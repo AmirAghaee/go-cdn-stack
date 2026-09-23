@@ -34,6 +34,8 @@ const appVersion = "v1.0.0"
 
 func main() {
 	cfg := config.Load()
+
+	// Maintenance commands use the same configuration without starting the edge.
 	if len(os.Args) > 1 {
 		if os.Args[1] != "purge-cache" {
 			log.Fatalf("unknown command %q", os.Args[1])
@@ -45,6 +47,7 @@ func main() {
 	}
 	gin.SetMode(cfg.GinMode)
 
+	// Restore cache metadata before accepting requests.
 	metrics := observability.NewMetrics()
 	cacheStore, err := cachefilesystem.New(cfg.CacheDir, cfg.CleanerIntervalDuration, metrics)
 	if err != nil {
@@ -55,11 +58,13 @@ func main() {
 		log.Printf("load cache metadata: %v", err)
 	}
 
+	// Control-plane synchronization and origin proxying have separate HTTP limits.
 	controlPanelHTTPClient := &http.Client{
 		Timeout:   30 * time.Second,
 		Transport: http.DefaultTransport.(*http.Transport).Clone(),
 	}
 	defer controlPanelHTTPClient.CloseIdleConnections()
+
 	originHTTPClient, err := originhttp.New(originhttp.Options{
 		DialTimeout:           cfg.OriginDialTimeoutDuration,
 		ResponseHeaderTimeout: cfg.OriginResponseHeaderTimeoutDuration,
@@ -72,6 +77,7 @@ func main() {
 		log.Fatalf("initialize origin HTTP client: %v", err)
 	}
 	defer originHTTPClient.CloseIdleConnections()
+
 	cdnStore := memorystore.New()
 	snapshotService := cdn.NewService(
 		controlpanelclient.New(cfg.ControlPanelURL, cfg.EdgeServiceToken, controlPanelHTTPClient),
@@ -79,6 +85,7 @@ func main() {
 		filesystemstore.New(cfg.SnapshotFile),
 		cfg.SyncIntervalDuration,
 	)
+	// A local snapshot remains usable if the first control-panel fetch fails.
 	if err := snapshotService.LoadLocal(context.Background()); err != nil {
 		log.Printf("load last-known-good CDN snapshot: %v", err)
 	}
@@ -99,6 +106,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("initialize proxy trust policy: %v", err)
 	}
+
 	httpLimits := httpserver.Limits{
 		ReadHeaderTimeout:     cfg.HTTPReadHeaderTimeoutDuration,
 		IdleTimeout:           cfg.HTTPIdleTimeoutDuration,
@@ -112,10 +120,13 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	go cacheStore.RunCleaner(ctx)
+
+	// Periodic synchronization also recovers from missed NATS notifications.
 	go snapshotService.RunPeriodic(ctx, func(err error) {
 		log.Printf("periodic CDN synchronization failed: %v", err)
 	})
 
+	// Messaging can reconnect without blocking HTTP service or periodic sync.
 	broker, err := natsbroker.New(cfg.NATSURL)
 	if err != nil {
 		log.Fatalf("initialize NATS client: %v", err)
