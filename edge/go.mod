@@ -3,7 +3,6 @@ module github.com/AmirAghaee/go-cdn-stack/edge
 go 1.27.1
 
 require (
-	github.com/AmirAghaee/go-cdn-stack/pkg v0.0.0-20260909141357-f1c66c66c075
 	github.com/dgraph-io/ristretto/v2 v2.4.2
 	github.com/gin-gonic/gin v1.12.0
 	github.com/nats-io/nats.go v1.53.1
@@ -28,7 +27,6 @@ require (
 	github.com/go-viper/mapstructure/v2 v2.5.0 // indirect
 	github.com/goccy/go-json v0.10.6 // indirect
 	github.com/goccy/go-yaml v1.19.2 // indirect
-	github.com/golang-jwt/jwt/v5 v5.3.1 // indirect
 	github.com/json-iterator/go v1.1.12 // indirect
 	github.com/klauspost/compress v1.20.0 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.0 // indirect

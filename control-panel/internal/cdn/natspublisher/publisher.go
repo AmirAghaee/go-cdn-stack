@@ -1,18 +1,18 @@
 package natspublisher
 
-import (
-	"context"
-
-	"github.com/AmirAghaee/go-cdn-stack/pkg/messaging"
-)
+import "context"
 
 const snapshotSubject = "cdn.snapshot"
 
-type Publisher struct {
-	broker messaging.MessageBrokerInterface
+type publisher interface {
+	Publish(subject, message string) error
 }
 
-func New(broker messaging.MessageBrokerInterface) *Publisher {
+type Publisher struct {
+	broker publisher
+}
+
+func New(broker publisher) *Publisher {
 	return &Publisher{broker: broker}
 }
 

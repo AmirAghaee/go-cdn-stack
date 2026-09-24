@@ -23,8 +23,8 @@ import (
 	identitymongo "github.com/AmirAghaee/go-cdn-stack/control-panel/internal/identity/mongostore"
 	"github.com/AmirAghaee/go-cdn-stack/control-panel/internal/platform/config"
 	"github.com/AmirAghaee/go-cdn-stack/control-panel/internal/platform/httpserver"
+	"github.com/AmirAghaee/go-cdn-stack/control-panel/internal/platform/natsbroker"
 	"github.com/AmirAghaee/go-cdn-stack/pkg/jwt"
-	"github.com/AmirAghaee/go-cdn-stack/pkg/messaging"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
@@ -52,10 +52,11 @@ func main() {
 		log.Fatalf("mongo ping: %v", err)
 	}
 
-	broker, err := messaging.NewNatsBroker(cfg.NatsURL)
+	broker, err := natsbroker.New(cfg.NatsURL)
 	if err != nil {
 		log.Fatalf("messaging connect: %v", err)
 	}
+	defer broker.Close()
 
 	tokenManager := identityjwt.New(jwt.NewJWTManager(cfg.JWTSecret, cfg.JWTDuration))
 

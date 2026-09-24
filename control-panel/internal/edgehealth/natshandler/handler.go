@@ -7,11 +7,14 @@ import (
 	"time"
 
 	"github.com/AmirAghaee/go-cdn-stack/control-panel/internal/edgehealth"
-	"github.com/AmirAghaee/go-cdn-stack/pkg/messaging"
 )
 
+type subscriber interface {
+	Subscribe(subject string, handler func(message string)) error
+}
+
 type Handler struct {
-	broker   messaging.MessageBrokerInterface
+	broker   subscriber
 	recorder *edgehealth.Recorder
 }
 
@@ -23,7 +26,7 @@ type statusMessage struct {
 	Version   string    `json:"version"`
 }
 
-func New(broker messaging.MessageBrokerInterface, recorder *edgehealth.Recorder) *Handler {
+func New(broker subscriber, recorder *edgehealth.Recorder) *Handler {
 	return &Handler{broker: broker, recorder: recorder}
 }
 

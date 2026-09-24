@@ -7,11 +7,14 @@ import (
 	"time"
 
 	"github.com/AmirAghaee/go-cdn-stack/edge/internal/edgehealth"
-	"github.com/AmirAghaee/go-cdn-stack/pkg/messaging"
 )
 
+type publisher interface {
+	Publish(subject, message string) error
+}
+
 type Publisher struct {
-	broker messaging.MessageBrokerInterface
+	broker publisher
 }
 
 type statusDTO struct {
@@ -22,7 +25,7 @@ type statusDTO struct {
 	Version   string    `json:"version"`
 }
 
-func New(broker messaging.MessageBrokerInterface) *Publisher { return &Publisher{broker: broker} }
+func New(broker publisher) *Publisher { return &Publisher{broker: broker} }
 
 func (p *Publisher) Publish(ctx context.Context, status edgehealth.Status) error {
 	if err := ctx.Err(); err != nil {

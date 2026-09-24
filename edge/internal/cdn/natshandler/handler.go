@@ -4,20 +4,22 @@ import (
 	"context"
 	"log"
 	"time"
-
-	"github.com/AmirAghaee/go-cdn-stack/pkg/messaging"
 )
 
 type Synchronizer interface {
 	Sync(context.Context) error
 }
 
+type subscriber interface {
+	Subscribe(subject string, handler func(message string)) error
+}
+
 type Handler struct {
-	broker       messaging.MessageBrokerInterface
+	broker       subscriber
 	synchronizer Synchronizer
 }
 
-func New(broker messaging.MessageBrokerInterface, synchronizer Synchronizer) *Handler {
+func New(broker subscriber, synchronizer Synchronizer) *Handler {
 	return &Handler{broker: broker, synchronizer: synchronizer}
 }
 
