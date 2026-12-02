@@ -87,6 +87,92 @@ production deployment, set strong, different `JWT_SECRET` and `EDGE_SERVICE_TOKE
 values in the environment, or copy the root `.env.example` to `.env` and replace
 both values before starting the stack.
 
+### Local edge HTTPS demo
+
+Run the following from the repository root with OpenSSL and a Docker Compose
+version that supports `!reset` and `!override`. Start with a new `.local-tls`
+directory. These commands create a 30-day local CA and a 7-day certificate for
+`app.cdn.test`.
+
+```bash
+(
+  set -eu
+  umask 077
+  mkdir .local-tls
+  openssl req -x509 -newkey rsa:3072 -nodes -days 30 -sha256 \
+    -subj '/CN=Go CDN Local CA' \
+    -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' \
+    -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+    -keyout .local-tls/ca.key -out .local-tls/ca.pem
+  openssl req -new -newkey rsa:2048 -nodes -subj '/CN=app.cdn.test' \
+    -keyout .local-tls/edge.key -out .local-tls/edge.csr
+  printf '%s\n' 'basicConstraints=critical,CA:FALSE' \
+    'keyUsage=critical,digitalSignature,keyEncipherment' \
+    'extendedKeyUsage=serverAuth' 'subjectAltName=DNS:app.cdn.test' \
+    > .local-tls/edge.ext
+  openssl x509 -req -in .local-tls/edge.csr -CA .local-tls/ca.pem \
+    -CAkey .local-tls/ca.key -CAcreateserial -days 7 -sha256 \
+    -extfile .local-tls/edge.ext -out .local-tls/edge.pem
+)
+```
+
+The CA key stays on the host. Compose mounts the leaf key and certificate
+read-only. The leaf is signed directly by the root CA, so its PEM file is
+sufficient for the server certificate chain. Keep `.local-tls` private. On a
+standalone edge, set both `TLS_CERT_FILE` and `TLS_KEY_FILE` for TLS 1.2 or newer
+on the public listener, or leave both empty for HTTP. The edge loads the pair
+at startup. After replacing the files, restart a standalone edge or recreate the
+edge container to pick up the replacement bind mounts.
+
+```bash
+compose_https() {
+  docker compose -p go-cdn-https -f docker-compose.yml -f docker-compose.https.yml "$@"
+}
+compose_https up -d --build --wait
+compose_https exec control-panel ./app create-user --email https-admin@example.test
+```
+
+Sign in at [http://127.0.0.1:13000](http://127.0.0.1:13000) and create an active
+CDN for `app.cdn.test` with origin `http://origin:8081` and a cache TTL of `300`
+seconds. The sample origin is on a dedicated internal network. The edge allows
+its private address through `172.30.251.2/32`. The dashboard, edge HTTPS endpoint,
+and edge health/metrics listener are published on loopback.
+
+Wait for the route to appear in the edge snapshot. Then, on the demo's cold cache,
+fetch the image twice. `--resolve` supplies the local IP while preserving the name
+used for certificate validation and routing.
+
+```bash
+curl -fsS http://127.0.0.1:18090/readyz
+compose_https exec -T edge grep -q 'app.cdn.test' /root/cache/cdns.json
+
+fetch_https() {
+  curl --noproxy app.cdn.test --cacert .local-tls/ca.pem \
+    --resolve app.cdn.test:8443:127.0.0.1 -fsS "$@"
+}
+fetch_https -o /tmp/go-cdn-first.jpg https://app.cdn.test:8443/image.jpg
+fetch_https -o /tmp/go-cdn-second.jpg https://app.cdn.test:8443/image.jpg
+cmp origin-sample/public/image.jpg /tmp/go-cdn-first.jpg
+cmp /tmp/go-cdn-first.jpg /tmp/go-cdn-second.jpg
+curl -fsS http://127.0.0.1:18090/metrics | grep 'app.cdn.test' | \
+  grep -E '^edge_(cache_hits|cache_misses|origin_requests)_total'
+compose_https logs origin
+```
+
+The hit, miss, and successful origin request counters each increase by one. The
+origin logs one `GET /image.jpg`. To exercise host rejection, create an inactive
+CDN for `inactive.cdn.test` with the distinct origin URL `http://origin:8081/`.
+Keep the TLS URL unchanged and pass `--http1.1 -H 'Host: inactive.cdn.test'` to
+`fetch_https`. Repeat with `Host: unknown.cdn.test`. Both requests return 502
+and generate no entries in the origin access log.
+
+To check last-known-good recovery, stop `control-panel` and `nats` in this
+project, fetch the same image and an uncached URI such as `/image.jpg?offline=1`,
+then restart the edge. Once `/readyz` returns 200, repeat the fetch with a new
+query value while both dependencies remain stopped. Use
+`compose_https start nats control-panel` to restore them. Use `compose_https down`
+to stop the demo and retain its volumes.
+
 ### 1. Clone the repo
 
 ```bash

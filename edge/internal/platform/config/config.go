@@ -20,6 +20,8 @@ type Config struct {
 	CacheMaxObjectSizeBytes     int64    `mapstructure:"CACHE_MAX_OBJECT_SIZE_BYTES"`
 	AppCacheURL                 string   `mapstructure:"APP_CACHE_URL"`
 	AppInternalURL              string   `mapstructure:"APP_INTERNAL_URL"`
+	TLSCertFile                 string   `mapstructure:"TLS_CERT_FILE"`
+	TLSKeyFile                  string   `mapstructure:"TLS_KEY_FILE"`
 	ControlPanelURL             string   `mapstructure:"CONTROL_PANEL_URL"`
 	NATSURL                     string   `mapstructure:"NATS_URL"`
 	EdgeServiceToken            string   `mapstructure:"EDGE_SERVICE_TOKEN"`
@@ -62,6 +64,8 @@ func Load() *Config {
 	v.SetDefault("CACHE_MAX_OBJECT_SIZE_BYTES", 0)
 	v.SetDefault("APP_CACHE_URL", "127.0.0.1:8080")
 	v.SetDefault("APP_INTERNAL_URL", "127.0.0.1:8090")
+	v.SetDefault("TLS_CERT_FILE", "")
+	v.SetDefault("TLS_KEY_FILE", "")
 	v.SetDefault("CONTROL_PANEL_URL", "http://127.0.0.1:9001")
 	v.SetDefault("NATS_URL", "nats://127.0.0.1:4222")
 	v.SetDefault("EDGE_SERVICE_TOKEN", "local-edge-service-token")

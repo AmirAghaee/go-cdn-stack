@@ -45,6 +45,10 @@ func main() {
 		}
 		return
 	}
+	publicTLS, err := httpserver.LoadPublicTLS(cfg.TLSCertFile, cfg.TLSKeyFile)
+	if err != nil {
+		log.Fatalf("configure edge HTTPS: %v", err)
+	}
 	gin.SetMode(cfg.GinMode)
 
 	// Restore cache metadata before accepting requests.
@@ -115,6 +119,7 @@ func main() {
 		MaxConcurrentRequests: cfg.HTTPMaxConcurrent,
 	}
 	publicServer := httpserver.NewPublic(cfg.AppCacheURL, handler, httpLimits)
+	publicServer.TLSConfig = publicTLS
 	internalServer := httpserver.NewInternal(cfg.AppInternalURL, snapshotService, httpLimits)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -183,8 +188,15 @@ func runHealthPublisher(ctx context.Context, broker *natsbroker.Broker, readines
 }
 
 func serve(server *http.Server, name string, errorsChannel chan<- error) {
-	log.Printf("%s edge server listening on %s", name, server.Addr)
-	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	var err error
+	if server.TLSConfig != nil {
+		log.Printf("%s edge server listening on %s (HTTPS)", name, server.Addr)
+		err = server.ListenAndServeTLS("", "")
+	} else {
+		log.Printf("%s edge server listening on %s (HTTP)", name, server.Addr)
+		err = server.ListenAndServe()
+	}
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		errorsChannel <- fmt.Errorf("%s server: %w", name, err)
 	}
 }

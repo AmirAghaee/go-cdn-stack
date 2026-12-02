@@ -5,3 +5,4 @@ dashboard/node_modules
 dashboard/dist
 **/*.cache
 **/*.cache.json
+.local-tls/

@@ -1,4 +1,4 @@
-FROM golang:1.25 AS builder
+FROM golang:1.27.1 AS builder
 
 WORKDIR /app
 
@@ -11,4 +11,5 @@ RUN CGO_ENABLED=0 GOOS=linux go build -o app main.go
 FROM alpine:3.19
 WORKDIR /root/
 COPY --from=builder /app/app .
+COPY origin-sample/public/ ./public/
 CMD ["./app"]
