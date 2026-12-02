@@ -13,7 +13,6 @@ fixture:
 - `control-panel`: management API and source of truth for CDN configuration.
 - `edge`: data-plane service that serves cached content and proxies to origins.
 - `origin-sample`: development-only origin server.
-- `pkg`: narrowly scoped shared packages that are truly service-independent.
 
 There is no mid-tier service. Do not introduce an extra network hop between edge
 and origin unless an origin-shield requirement has been demonstrated with traffic
@@ -306,8 +305,7 @@ Minimum verification for a change:
 ```bash
 cd control-panel && go test ./... && go vet ./...
 cd ../edge && go test ./... && go vet ./...
-cd ../pkg && go test ./... && go vet ./...
-git diff --check
+cd .. && git diff --check
 ```
 
 Also validate `docker compose config` and run focused integration tests when

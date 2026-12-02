@@ -24,7 +24,6 @@ import (
 	"github.com/AmirAghaee/go-cdn-stack/control-panel/internal/platform/config"
 	"github.com/AmirAghaee/go-cdn-stack/control-panel/internal/platform/httpserver"
 	"github.com/AmirAghaee/go-cdn-stack/control-panel/internal/platform/natsbroker"
-	"github.com/AmirAghaee/go-cdn-stack/pkg/jwt"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
@@ -58,7 +57,7 @@ func main() {
 	}
 	defer broker.Close()
 
-	tokenManager := identityjwt.New(jwt.NewJWTManager(cfg.JWTSecret, cfg.JWTDuration))
+	tokenManager := identityjwt.New(cfg.JWTSecret, cfg.JWTDuration)
 
 	identityService := identity.NewService(identitymongo.New(client.Database(cfg.DB)), tokenManager)
 	refreshNotifier := cdnnats.New(broker)
@@ -107,7 +106,7 @@ func createUser(cfg *config.Config, args []string) error {
 	}
 	cancel()
 
-	tokenManager := identityjwt.New(jwt.NewJWTManager(cfg.JWTSecret, cfg.JWTDuration))
+	tokenManager := identityjwt.New(cfg.JWTSecret, cfg.JWTDuration)
 	service := identity.NewService(identitymongo.New(client.Database(cfg.DB)), tokenManager)
 	if err := identitycli.NewCreateUserCommand(service).Run(context.Background(), args); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
