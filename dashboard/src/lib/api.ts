@@ -1,4 +1,4 @@
-import type { CDN, CDNInput, LoginResponse, MessageResponse, NodeHealth, User } from '../types'
+import type { CDN, CDNInput, CertificateFleet, DNSRecordSet, DNSZone, LoginResponse, MessageResponse, NodeHealth, User } from '../types'
 
 const API_BASE = '/control-api'
 
@@ -90,4 +90,18 @@ export const api = {
   deleteCDN: (id: string) => request<void>(`/api/cdns/${id}`, { method: 'DELETE' }),
   refreshSnapshot: () => request<MessageResponse>('/api/snapshot', { method: 'POST' }),
   listNodeHealth: () => request<NodeHealth[]>('/api/health/nodes'),
+  getDNSZone: () => request<DNSZone>('/api/dns/zone'),
+  getCertificates: () => request<CertificateFleet>('/api/certificates'),
+  requestCertificate: (hostname: string) => request<void>('/api/certificates', {
+    method: 'POST', body: JSON.stringify({ hostname }),
+  }),
+  editDNSZone: (revision: number, records: DNSRecordSet[]) => request<void>('/api/dns/zone', {
+    method: 'PUT', body: JSON.stringify({ revision, records }),
+  }),
+  publishDNSZone: (revision: number) => request<{ status: 'pending' } | undefined>('/api/dns/zone/publish', {
+    method: 'POST', body: JSON.stringify({ revision }),
+  }),
+  rollbackDNSZone: (revision: number) => request<{ status: 'pending' } | undefined>('/api/dns/zone/rollback', {
+    method: 'POST', body: JSON.stringify({ revision }),
+  }),
 }
