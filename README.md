@@ -52,12 +52,21 @@ This project implements a **Content Delivery Network (CDN)** system with the fol
 The complete local stack runs without a `.env` file:
 
 ```bash
-docker compose up --build
+docker compose up -d --build --wait
 ```
 
 Open the dashboard at [http://localhost:3000](http://localhost:3000). The
 dashboard proxies API requests to the control-panel container, so no separate
-browser-side API configuration is required.
+browser-side API configuration is required. Create the first dashboard account
+with the interactive command:
+
+```bash
+docker compose exec control-panel ./app create-user --email admin@example.test
+```
+
+The edge serves HTTP on port 8080 by default. PowerDNS initializes `cdn.test`
+and serves authoritative DNS on loopback port 1053. MongoDB, NATS, and the
+PowerDNS management API are reachable from their Compose networks.
 
 Prometheus is available at [http://localhost:9090](http://localhost:9090). It
 scrapes the edge metrics endpoint every 15 seconds and retains data for 30 days
@@ -87,91 +96,125 @@ production deployment, set strong, different `JWT_SECRET` and `EDGE_SERVICE_TOKE
 values in the environment, or copy the root `.env.example` to `.env` and replace
 both values before starting the stack.
 
-### Local edge HTTPS demo
+### Local authoritative DNS
 
-Run the following from the repository root with OpenSSL and a Docker Compose
-version that supports `!reset` and `!override`. Start with a new `.local-tls`
-directory. These commands create a 30-day local CA and a 7-day certificate for
-`app.cdn.test`.
+The default stack includes PowerDNS and its test zone. After running
+`docker compose up -d --build --wait`, query it directly:
 
 ```bash
-(
-  set -eu
-  umask 077
-  mkdir .local-tls
-  openssl req -x509 -newkey rsa:3072 -nodes -days 30 -sha256 \
-    -subj '/CN=Go CDN Local CA' \
-    -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' \
-    -addext 'keyUsage=critical,keyCertSign,cRLSign' \
-    -keyout .local-tls/ca.key -out .local-tls/ca.pem
-  openssl req -new -newkey rsa:2048 -nodes -subj '/CN=app.cdn.test' \
-    -keyout .local-tls/edge.key -out .local-tls/edge.csr
-  printf '%s\n' 'basicConstraints=critical,CA:FALSE' \
-    'keyUsage=critical,digitalSignature,keyEncipherment' \
-    'extendedKeyUsage=serverAuth' 'subjectAltName=DNS:app.cdn.test' \
-    > .local-tls/edge.ext
-  openssl x509 -req -in .local-tls/edge.csr -CA .local-tls/ca.pem \
-    -CAkey .local-tls/ca.key -CAcreateserial -days 7 -sha256 \
-    -extfile .local-tls/edge.ext -out .local-tls/edge.pem
-)
+dig @127.0.0.1 -p 1053 cdn.test SOA +norecurse
+dig @127.0.0.1 -p 1053 sample.cdn.test A +tcp +norecurse
 ```
 
-The CA key stays on the host. Compose mounts the leaf key and certificate
-read-only. The leaf is signed directly by the root CA, so its PEM file is
-sufficient for the server certificate chain. Keep `.local-tls` private. On a
-standalone edge, set both `TLS_CERT_FILE` and `TLS_KEY_FILE` for TLS 1.2 or newer
-on the public listener, or leave both empty for HTTP. The edge loads the pair
-at startup. After replacing the files, restart a standalone edge or recreate the
-edge container to pick up the replacement bind mounts.
+In the dashboard at `http://127.0.0.1:3000`, open **DNS** to edit and publish
+DNS-only records. The dashboard shows the desired revision, verified served
+revision and SOA serial, and any publication error. PowerDNS serves the
+published records from its SQLite volume and exposes its management API on the
+private Compose network. Proxied records require the certificate fleet below.
+
+To retire a route, publish its DNS removal or replacement first. The control
+panel blocks route retirement while a published or pending proxied record
+references it and until the previously served TTLs have elapsed.
+
+### Admin-led certificate issuance
+
+Set `DNS_ZONE_NAME`, `DNS_ZONE_NAMESERVER`, `DNS_ZONE_NAMESERVER_ADDRESS`, and
+`DNS_ZONE_HOSTMASTER` for a dedicated PowerDNS zone. Pre-provision it as Native
+with `SOA-EDIT-API INCREASE`, a 60-second apex SOA and NS, and IPv4 nameserver
+glue. The default SOA timers are 3600, 600, 86400, and 60 seconds. Initialize the
+integration with those infrastructure records only. Manage further records
+through the dashboard.
+
+Set `CERTIFICATE_MANAGEMENT_ENABLED=true` on the control panel and all edges
+that should serve managed certificates. Set `EDGE_SERVICE_TOKEN` to the same
+random secret of at least 32 characters on those services. It authorizes
+snapshot reads and initial edge registration. Registered edges use their own
+persistent credentials for certificate delivery, including after the shared
+token is rotated. Generate the encryption key once
+with `openssl rand -base64 32` and set `CERTIFICATE_ENCRYPTION_KEY` to that
+Base64 value in the control-panel environment. Keep the key stable across
+restarts so the panel can decrypt stored certificate bundles. When moving a key
+from an existing file, copy its Base64 value into the new variable. The control
+panel stores the encrypted ACME account key and the pending DNS cleanup record
+in MongoDB. Run one issuance worker per certificate database. When upgrading
+from local ACME files, the panel creates its ACME account in MongoDB on first
+use. Check any old `challenge.json` for a TXT entry left by an interrupted order.
+
+Edges use `CONTROL_PANEL_URL` for snapshots, registration, and certificate
+delivery through the control panel's main `APP_URL` listener. For example, in
+Compose this is `http://control-panel:9001`. The development Compose file
+publishes port 9001 to host loopback. For edges on other hosts, expose the
+listener on the trusted internal network and keep `/edge/v1/certificates` off
+public reverse proxies. HTTP carries enrollment credentials and certificate
+private keys in plaintext.
+
+Point `CERTIFICATE_CACHE_DIR` at a separate persistent volume for each edge. On
+first startup the edge creates and persists its ID and credential there,
+registers over the control-panel API, and appears in **DNS → Certificates**. Set
+`CERTIFICATE_EDGE_ID` only if you need to supply a stable ID. Use
+`CERTIFICATE_ISSUING_CA_FILE` for a test issuing CA.
+
+Create an active CDN route and request a certificate under **DNS → Certificates**.
+All registered edges receive managed certificates, including previously issued
+certificates and certificates issued with older group assignments. Existing
+edges keep their identity when their persistent volume is retained. Edges report
+the installed certificate version and active route over the private delivery API.
+Set `EDGE_PUBLIC_IP` on each edge to its client-facing IPv4 address. The edge
+reports it on enrollment and refreshes it with the same identity. Optional
+`EDGE_REGION` labels the deployment in the dashboard. A blank IP keeps the edge
+out of DNS answers. The control panel checks fresh route and certificate reports
+and verifies HTTPS on that IP at port 443 using the hostname as SNI. It must
+have network access to those public endpoints.
+
+A new proxied hostname needs at least one ready edge. For published hostnames,
+the panel reconciles the A record set with the ready addresses, independently
+of admin DNS revisions. If every edge is unavailable, the A record is withdrawn
+until one recovers. Recursive resolvers can retain old answers until their TTL
+expires. The answer includes all ready IPv4 addresses for DNS load distribution.
+The authenticated `/internal/v1/hostname-ready?hostname=...` endpoint is available
+to ingress operators. Node health continues over NATS.
+
+Renewal starts 10 days before expiry. The dashboard warns if renewal or deployment
+is still pending 5 days before expiration. NATS subject
+`edge.certificates.changed.v1.<edge-id>` carries the hostname and opaque version.
+Edges reconcile over the control-panel API after notifications and periodically.
+
+### Local ACME testing with Pebble
+
+The `lab` profile adds Pebble and the sample origin to the default stack.
+Generate Pebble's transport certificate and CA under `pebble/.tls`, then
+start the lab and fetch the issuing root for the edge:
 
 ```bash
-compose_https() {
-  docker compose -p go-cdn-https -f docker-compose.yml -f docker-compose.https.yml "$@"
-}
-compose_https up -d --build --wait
-compose_https exec control-panel ./app create-user --email https-admin@example.test
+sh pebble/create-pebble-tls.sh
+docker compose --profile lab up -d --build --wait
+curl --noproxy '*' --cacert pebble/.tls/trust/transport-ca.pem \
+  --resolve pebble:15000:127.0.0.1 -fsS https://pebble:15000/roots/0 \
+  -o pebble/.tls/trust/issuing-ca.pem
 ```
 
-Sign in at [http://127.0.0.1:13000](http://127.0.0.1:13000) and create an active
-CDN for `app.cdn.test` with origin `http://origin:8081` and a cache TTL of `300`
-seconds. The sample origin is on a dedicated internal network. The edge allows
-its private address through `172.30.251.2/32`. The dashboard, edge HTTPS endpoint,
-and edge health/metrics listener are published on loopback.
+Set the following environment values before recreating `control-panel` and
+`edge`. Generate the two credentials once with `openssl rand -base64 32` and
+the database encryption key with the same command. Keep those values stable
+between restarts.
 
-Wait for the route to appear in the edge snapshot. Then, on the demo's cold cache,
-fetch the image twice. `--resolve` supplies the local IP while preserving the name
-used for certificate validation and routing.
-
-```bash
-curl -fsS http://127.0.0.1:18090/readyz
-compose_https exec -T edge grep -q 'app.cdn.test' /root/cache/cdns.json
-
-fetch_https() {
-  curl --noproxy app.cdn.test --cacert .local-tls/ca.pem \
-    --resolve app.cdn.test:8443:127.0.0.1 -fsS "$@"
-}
-fetch_https -o /tmp/go-cdn-first.jpg https://app.cdn.test:8443/image.jpg
-fetch_https -o /tmp/go-cdn-second.jpg https://app.cdn.test:8443/image.jpg
-cmp origin-sample/public/image.jpg /tmp/go-cdn-first.jpg
-cmp /tmp/go-cdn-first.jpg /tmp/go-cdn-second.jpg
-curl -fsS http://127.0.0.1:18090/metrics | grep 'app.cdn.test' | \
-  grep -E '^edge_(cache_hits|cache_misses|origin_requests)_total'
-compose_https logs origin
+```dotenv
+CERTIFICATE_MANAGEMENT_ENABLED=true
+CERTIFICATE_ACME_DIRECTORY_URL=https://pebble:14000/dir
+CERTIFICATE_ACME_TRANSPORT_CA_FILE=/run/pebble-trust/transport-ca.pem
+CERTIFICATE_ACME_ROOT_URL=https://pebble:15000/roots/0
+CERTIFICATE_ISSUING_CA_FILE=/run/pebble-trust/issuing-ca.pem
 ```
 
-The hit, miss, and successful origin request counters each increase by one. The
-origin logs one `GET /image.jpg`. To exercise host rejection, create an inactive
-CDN for `inactive.cdn.test` with the distinct origin URL `http://origin:8081/`.
-Keep the TLS URL unchanged and pass `--http1.1 -H 'Host: inactive.cdn.test'` to
-`fetch_https`. Repeat with `Host: unknown.cdn.test`. Both requests return 502
-and generate no entries in the origin access log.
-
-To check last-known-good recovery, stop `control-panel` and `nats` in this
-project, fetch the same image and an uncached URI such as `/image.jpg?offline=1`,
-then restart the edge. Once `/readyz` returns 200, repeat the fetch with a new
-query value while both dependencies remain stopped. Use
-`compose_https start nats control-panel` to restore them. Use `compose_https down`
-to stop the demo and retain its volumes.
+With those values and the three secrets set in the environment or root `.env`,
+run `docker compose --profile lab up -d --wait`. Create a route such as
+`app.cdn.test` with origin `http://origin:8081` and request its certificate
+from the DNS page. Use `curl --resolve app.cdn.test:8080:127.0.0.1 --cacert
+pebble/.tls/trust/issuing-ca.pem https://app.cdn.test:8080/image.jpg`
+to try the issued certificate locally. For DNS-published proxy records, the
+edge must also have a public IP reachable from the control panel on port 443.
+If Pebble is restarted, fetch its issuing root again before testing new
+certificates.
 
 ### 1. Clone the repo
 

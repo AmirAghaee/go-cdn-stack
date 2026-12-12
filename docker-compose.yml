@@ -3,57 +3,92 @@ services:
     build:
       context: .
       dockerfile: dashboard/Dockerfile
-    container_name: dashboard
     ports:
-      - "3000:80"
+      - "127.0.0.1:${DASHBOARD_PORT:-3000}:80"
     depends_on:
-      - control-panel
+      control-panel:
+        condition: service_healthy
     restart: unless-stopped
 
   control-panel:
     build:
       context: .
       dockerfile: control-panel/Dockerfile
-    container_name: control-panel
     ports:
-      - "9001:9001"
+      - "127.0.0.1:${CONTROL_PANEL_PORT:-9001}:9001"
     environment:
       APP_URL: 0.0.0.0:9001
       NATS_URL: nats://nats:4222
       MONGO_URI: mongodb://admin:admin@mongo:27017/?authSource=admin
       JWT_SECRET: ${JWT_SECRET:-local-development-secret}
       EDGE_SERVICE_TOKEN: ${EDGE_SERVICE_TOKEN:-local-edge-service-token}
+      POWERDNS_URL: http://powerdns:8081
+      POWERDNS_API_KEY: ${LOCAL_PDNS_API_KEY:-local-powerdns-demo-key}
+      POWERDNS_DNS_ADDRESS: powerdns:53
+      CERTIFICATE_MANAGEMENT_ENABLED: ${CERTIFICATE_MANAGEMENT_ENABLED:-false}
+      CERTIFICATE_ENCRYPTION_KEY: ${CERTIFICATE_ENCRYPTION_KEY:-}
+      CERTIFICATE_ACME_DIRECTORY_URL: ${CERTIFICATE_ACME_DIRECTORY_URL:-https://acme-v02.api.letsencrypt.org/directory}
+      CERTIFICATE_ACME_TRANSPORT_CA_FILE: ${CERTIFICATE_ACME_TRANSPORT_CA_FILE:-}
+      CERTIFICATE_ACME_ROOT_URL: ${CERTIFICATE_ACME_ROOT_URL:-}
+    volumes:
+      - ./pebble/.tls/trust:/run/pebble-trust:ro
+    networks:
+      - default
+      - dns
     depends_on:
-      - nats
-      - mongo
+      mongo:
+        condition: service_healthy
+      nats:
+        condition: service_started
+      powerdns:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null --header=\"Authorization: Bearer $$EDGE_SERVICE_TOKEN\" http://127.0.0.1:9001/edge/v1/snapshot"]
+      interval: 3s
+      timeout: 2s
+      retries: 15
     restart: unless-stopped
 
   edge:
     build:
       context: .
       dockerfile: edge/Dockerfile
-    container_name: edge
     ports:
-      - "8080:8080"
-      - "8090:8090"
+      - "127.0.0.1:${EDGE_PORT:-8080}:8080"
+      - "127.0.0.1:${EDGE_INTERNAL_PORT:-8090}:8090"
     environment:
       APP_CACHE_URL: 0.0.0.0:8080
       APP_INTERNAL_URL: 0.0.0.0:8090
       CONTROL_PANEL_URL: http://control-panel:9001
       NATS_URL: nats://nats:4222
       EDGE_SERVICE_TOKEN: ${EDGE_SERVICE_TOKEN:-local-edge-service-token}
-    depends_on:
-      - control-panel
-      - nats
+      ORIGIN_ALLOWED_CIDRS: ${ORIGIN_ALLOWED_CIDRS:-${LAB_ORIGIN_IP:-172.30.245.2}/32}
+      CERTIFICATE_MANAGEMENT_ENABLED: ${CERTIFICATE_MANAGEMENT_ENABLED:-false}
+      CERTIFICATE_CACHE_DIR: /root/certificates
+      CERTIFICATE_ISSUING_CA_FILE: ${CERTIFICATE_ISSUING_CA_FILE:-}
+      EDGE_PUBLIC_IP: ${EDGE_PUBLIC_IP:-}
+      EDGE_REGION: ${EDGE_REGION:-}
     volumes:
       - edge_cache:/root/cache
+      - edge_certificates:/root/certificates
+      - ./pebble/.tls/trust:/run/pebble-trust:ro
+    networks:
+      - default
+      - fixture
+    depends_on:
+      control-panel:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8090/readyz"]
+      interval: 3s
+      timeout: 2s
+      retries: 15
     restart: unless-stopped
 
   prometheus:
     image: prom/prometheus:v3.5.0
-    container_name: prometheus
     ports:
-      - "9090:9090"
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"
       - "--storage.tsdb.path=/prometheus"
@@ -69,49 +104,93 @@ services:
   grafana:
     image: grafana/grafana:13.2.1
     ports:
-      - "3001:3000"
+      - "127.0.0.1:${GRAFANA_PORT:-3001}:3000"
     environment:
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
       GF_USERS_ALLOW_SIGN_UP: "false"
     volumes:
       - grafana_data:/var/lib/grafana
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
-      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - ./grafana/dashboards:/etc/grafana/dashboards:ro
     depends_on:
       - prometheus
     restart: unless-stopped
 
-  # origin:
-  #   build:
-  #     context: .
-  #     dockerfile: origin-sample/Dockerfile
-  #   container_name: origin
-  #   ports:
-  #     - "8081:8081"
-  #   restart: unless-stopped
-
   nats:
-    image: nats
-    container_name: nats_broker
-    ports:
-      - "4222:4222"
-      - "8222:8222"
+    image: nats@sha256:c50b0a773c6c8d033cad54f7c53cb97fd6e09b3bfc1accda7cd4fa94e19e9ed9
     restart: unless-stopped
 
   mongo:
-    image: mongo:latest
-    container_name: mongo
-    ports:
-      - "27017:27017"
+    image: mongo@sha256:192e2724093257a7db12db6cbafd92e3e5d51937f13846d49ea555cea85787ce
     environment:
       MONGO_INITDB_ROOT_USERNAME: admin
       MONGO_INITDB_ROOT_PASSWORD: admin
     volumes:
       - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "quit(db.adminCommand({ping: 1}).ok ? 0 : 1)"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
     restart: unless-stopped
+
+  powerdns:
+    image: powerdns/pdns-auth-51:5.1.7
+    entrypoint: ["/usr/bin/tini", "--", "/bin/sh", "/local/powerdns-start.sh"]
+    environment:
+      PDNS_AUTH_API_KEY: ${LOCAL_PDNS_API_KEY:-local-powerdns-demo-key}
+    ports:
+      - "127.0.0.1:${DNS_PORT:-1053}:53/udp"
+      - "127.0.0.1:${DNS_PORT:-1053}:53/tcp"
+    volumes:
+      - powerdns_data:/var/lib/powerdns
+      - ./powerdns/powerdns-start.sh:/local/powerdns-start.sh:ro
+    networks:
+      - dns
+    healthcheck:
+      test: ["CMD", "pdns_control", "uptime"]
+      interval: 3s
+      timeout: 2s
+      retries: 15
+    restart: unless-stopped
+
+  origin:
+    profiles: [lab]
+    build:
+      context: .
+      dockerfile: origin-sample/Dockerfile
+    networks:
+      fixture:
+        ipv4_address: ${LAB_ORIGIN_IP:-172.30.245.2}
+
+  pebble:
+    profiles: [lab]
+    image: ghcr.io/letsencrypt/pebble:2.10.1
+    command: ["-config", "/local/pebble.json", "-dnsserver", "powerdns:53"]
+    ports:
+      - "127.0.0.1:${PEBBLE_MANAGEMENT_PORT:-15000}:15000"
+    volumes:
+      - ./pebble/pebble.json:/local/pebble.json:ro
+      - ./pebble/.tls/server:/run/pebble-tls:ro
+    networks:
+      - dns
+    depends_on:
+      powerdns:
+        condition: service_healthy
+
+networks:
+  dns: {}
+  fixture:
+    internal: true
+    ipam:
+      config:
+        - subnet: ${LAB_ORIGIN_SUBNET:-172.30.245.0/29}
+          ip_range: ${LAB_EDGE_IP_RANGE:-172.30.245.4/30}
 
 volumes:
   mongo_data:
   edge_cache:
+  edge_certificates:
   prometheus_data:
   grafana_data:
+  powerdns_data:

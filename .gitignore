@@ -3,6 +3,8 @@
 *.cache
 .env
 dashboard/node_modules/
+docs/
 dashboard/dist/
 cdns.json
 /.local-tls/
+/pebble/.tls/
