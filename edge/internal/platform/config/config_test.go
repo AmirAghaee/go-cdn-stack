@@ -6,15 +6,6 @@ import (
 	"time"
 )
 
-func TestTLSFilesEnvironment(t *testing.T) {
-	t.Setenv("TLS_CERT_FILE", "/tls/edge.pem")
-	t.Setenv("TLS_KEY_FILE", "/tls/edge.key")
-	cfg := Load()
-	if cfg.TLSCertFile != "/tls/edge.pem" || cfg.TLSKeyFile != "/tls/edge.key" {
-		t.Fatalf("TLS file settings = %q, %q", cfg.TLSCertFile, cfg.TLSKeyFile)
-	}
-}
-
 func TestTrustedProxiesEnvironment(t *testing.T) {
 	for _, tt := range []struct {
 		value string

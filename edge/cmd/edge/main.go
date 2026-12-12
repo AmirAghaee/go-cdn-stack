@@ -45,9 +45,9 @@ func main() {
 		}
 		return
 	}
-	publicTLS, err := httpserver.LoadPublicTLS(cfg.TLSCertFile, cfg.TLSKeyFile)
+	fleet, publicTLS, err := configureFleet(cfg)
 	if err != nil {
-		log.Fatalf("configure edge HTTPS: %v", err)
+		log.Fatalf("configure edge certificate delivery: %v", err)
 	}
 	gin.SetMode(cfg.GinMode)
 
@@ -83,6 +83,13 @@ func main() {
 	defer originHTTPClient.CloseIdleConnections()
 
 	cdnStore := memorystore.New()
+	instance := cfg.AppName
+	if fleet != nil {
+		if err := fleet.ConfigureEnrollment(cfg.EdgeServiceToken, cfg.EdgePublicIP, cfg.EdgeRegion, cdnStore); err != nil {
+			log.Fatalf("configure certificate enrollment: %v", err)
+		}
+		instance = fleet.ID()
+	}
 	snapshotService := cdn.NewService(
 		controlpanelclient.New(cfg.ControlPanelURL, cfg.EdgeServiceToken, controlPanelHTTPClient),
 		cdnStore,
@@ -120,11 +127,19 @@ func main() {
 	}
 	publicServer := httpserver.NewPublic(cfg.AppCacheURL, handler, httpLimits)
 	publicServer.TLSConfig = publicTLS
-	internalServer := httpserver.NewInternal(cfg.AppInternalURL, snapshotService, httpLimits)
+	observations := httpserver.Observations{Route: httpserver.ObserveRoute(cdnStore, cfg.EdgeServiceToken)}
+	if fleet != nil {
+		observations.HostnameReadiness = fleet.ObserveReadiness(cdnStore, cfg.EdgeServiceToken)
+	}
+	internalServer := httpserver.NewInternal(cfg.AppInternalURL, snapshotService, httpLimits, observations)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	go cacheStore.RunCleaner(ctx)
+	certificateDone := make(chan struct{})
+	if fleet == nil {
+		close(certificateDone)
+	}
 
 	// Periodic synchronization also recovers from missed NATS notifications.
 	go snapshotService.RunPeriodic(ctx, func(err error) {
@@ -137,6 +152,15 @@ func main() {
 		log.Fatalf("initialize NATS client: %v", err)
 	}
 	defer broker.Close()
+	if fleet != nil {
+		if err := broker.Subscribe(httpserver.CertificateChangeSubject+"."+instance, fleet.Notice); err != nil {
+			log.Printf("subscribe to certificate changes: %v", err)
+		}
+		go func() {
+			defer close(certificateDone)
+			fleet.Run(ctx, func(err error) { log.Printf("operation=sync_certificates error=%q", err) })
+		}()
+	}
 	initiallyConnected := broker.Connected()
 	if !initiallyConnected {
 		log.Printf("NATS unavailable; retrying while periodic CDN sync continues")
@@ -144,7 +168,7 @@ func main() {
 	if err := natshandler.New(broker, snapshotService).Register(ctx); err != nil {
 		log.Printf("register CDN snapshot subscriber: %v", err)
 	}
-	go runHealthPublisher(ctx, broker, snapshotService, cfg.AppName, initiallyConnected)
+	go runHealthPublisher(ctx, broker, snapshotService, instance, initiallyConnected)
 
 	serverErrors := make(chan error, 2)
 	go serve(publicServer, "public", serverErrors)
@@ -165,6 +189,7 @@ func main() {
 	if err := internalServer.Shutdown(shutdownCtx); err != nil {
 		log.Printf("shut down internal server: %v", err)
 	}
+	<-certificateDone
 }
 
 func purgeCache(directory string, args []string) error {

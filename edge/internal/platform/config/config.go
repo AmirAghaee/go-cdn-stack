@@ -9,35 +9,39 @@ import (
 )
 
 type Config struct {
-	TrustedProxies              []string `mapstructure:"TRUSTED_PROXIES"`
-	OriginAllowedCIDRs          []string `mapstructure:"ORIGIN_ALLOWED_CIDRS"`
-	AppName                     string   `mapstructure:"APP_NAME"`
-	GinMode                     string   `mapstructure:"APP_MODE"`
-	CacheTTL                    int      `mapstructure:"CACHE_TTL"`
-	CacheDir                    string   `mapstructure:"CACHE_DIR"`
-	MetadataExt                 string   `mapstructure:"METADATA_EXT"`
-	CleanerInterval             int      `mapstructure:"CACHE_CLEANER_TTL"`
-	CacheMaxObjectSizeBytes     int64    `mapstructure:"CACHE_MAX_OBJECT_SIZE_BYTES"`
-	AppCacheURL                 string   `mapstructure:"APP_CACHE_URL"`
-	AppInternalURL              string   `mapstructure:"APP_INTERNAL_URL"`
-	TLSCertFile                 string   `mapstructure:"TLS_CERT_FILE"`
-	TLSKeyFile                  string   `mapstructure:"TLS_KEY_FILE"`
-	ControlPanelURL             string   `mapstructure:"CONTROL_PANEL_URL"`
-	NATSURL                     string   `mapstructure:"NATS_URL"`
-	EdgeServiceToken            string   `mapstructure:"EDGE_SERVICE_TOKEN"`
-	SnapshotFile                string   `mapstructure:"CDN_SNAPSHOT_FILE"`
-	SyncInterval                int      `mapstructure:"CDN_SYNC_INTERVAL"`
-	HTTPReadHeaderTimeout       int      `mapstructure:"HTTP_READ_HEADER_TIMEOUT"`
-	HTTPIdleTimeout             int      `mapstructure:"HTTP_IDLE_TIMEOUT"`
-	HTTPMaxHeaderBytes          int      `mapstructure:"HTTP_MAX_HEADER_BYTES"`
-	HTTPMaxConnections          int      `mapstructure:"HTTP_MAX_CONNECTIONS"`
-	HTTPMaxConcurrent           int      `mapstructure:"HTTP_MAX_CONCURRENT_REQUESTS"`
-	OriginDialTimeout           int      `mapstructure:"ORIGIN_DIAL_TIMEOUT"`
-	OriginResponseHeaderTimeout int      `mapstructure:"ORIGIN_RESPONSE_HEADER_TIMEOUT"`
-	OriginIdleConnTimeout       int      `mapstructure:"ORIGIN_IDLE_CONNECTION_TIMEOUT"`
-	OriginMaxIdleConns          int      `mapstructure:"ORIGIN_MAX_IDLE_CONNECTIONS"`
-	OriginMaxIdlePerHost        int      `mapstructure:"ORIGIN_MAX_IDLE_CONNECTIONS_PER_HOST"`
-	OriginMaxConcurrent         int      `mapstructure:"ORIGIN_MAX_CONCURRENT_REQUESTS"`
+	TrustedProxies               []string `mapstructure:"TRUSTED_PROXIES"`
+	OriginAllowedCIDRs           []string `mapstructure:"ORIGIN_ALLOWED_CIDRS"`
+	AppName                      string   `mapstructure:"APP_NAME"`
+	GinMode                      string   `mapstructure:"APP_MODE"`
+	CacheTTL                     int      `mapstructure:"CACHE_TTL"`
+	CacheDir                     string   `mapstructure:"CACHE_DIR"`
+	MetadataExt                  string   `mapstructure:"METADATA_EXT"`
+	CleanerInterval              int      `mapstructure:"CACHE_CLEANER_TTL"`
+	CacheMaxObjectSizeBytes      int64    `mapstructure:"CACHE_MAX_OBJECT_SIZE_BYTES"`
+	AppCacheURL                  string   `mapstructure:"APP_CACHE_URL"`
+	AppInternalURL               string   `mapstructure:"APP_INTERNAL_URL"`
+	CertificateEdgeID            string   `mapstructure:"CERTIFICATE_EDGE_ID"`
+	EdgePublicIP                 string   `mapstructure:"EDGE_PUBLIC_IP"`
+	EdgeRegion                   string   `mapstructure:"EDGE_REGION"`
+	CertificateManagementEnabled bool     `mapstructure:"CERTIFICATE_MANAGEMENT_ENABLED"`
+	CertificateCacheDir          string   `mapstructure:"CERTIFICATE_CACHE_DIR"`
+	CertificateIssuingCA         string   `mapstructure:"CERTIFICATE_ISSUING_CA_FILE"`
+	ControlPanelURL              string   `mapstructure:"CONTROL_PANEL_URL"`
+	NATSURL                      string   `mapstructure:"NATS_URL"`
+	EdgeServiceToken             string   `mapstructure:"EDGE_SERVICE_TOKEN"`
+	SnapshotFile                 string   `mapstructure:"CDN_SNAPSHOT_FILE"`
+	SyncInterval                 int      `mapstructure:"CDN_SYNC_INTERVAL"`
+	HTTPReadHeaderTimeout        int      `mapstructure:"HTTP_READ_HEADER_TIMEOUT"`
+	HTTPIdleTimeout              int      `mapstructure:"HTTP_IDLE_TIMEOUT"`
+	HTTPMaxHeaderBytes           int      `mapstructure:"HTTP_MAX_HEADER_BYTES"`
+	HTTPMaxConnections           int      `mapstructure:"HTTP_MAX_CONNECTIONS"`
+	HTTPMaxConcurrent            int      `mapstructure:"HTTP_MAX_CONCURRENT_REQUESTS"`
+	OriginDialTimeout            int      `mapstructure:"ORIGIN_DIAL_TIMEOUT"`
+	OriginResponseHeaderTimeout  int      `mapstructure:"ORIGIN_RESPONSE_HEADER_TIMEOUT"`
+	OriginIdleConnTimeout        int      `mapstructure:"ORIGIN_IDLE_CONNECTION_TIMEOUT"`
+	OriginMaxIdleConns           int      `mapstructure:"ORIGIN_MAX_IDLE_CONNECTIONS"`
+	OriginMaxIdlePerHost         int      `mapstructure:"ORIGIN_MAX_IDLE_CONNECTIONS_PER_HOST"`
+	OriginMaxConcurrent          int      `mapstructure:"ORIGIN_MAX_CONCURRENT_REQUESTS"`
 
 	CacheTTLDuration                    time.Duration `mapstructure:"-"`
 	CleanerIntervalDuration             time.Duration `mapstructure:"-"`
@@ -64,8 +68,12 @@ func Load() *Config {
 	v.SetDefault("CACHE_MAX_OBJECT_SIZE_BYTES", 0)
 	v.SetDefault("APP_CACHE_URL", "127.0.0.1:8080")
 	v.SetDefault("APP_INTERNAL_URL", "127.0.0.1:8090")
-	v.SetDefault("TLS_CERT_FILE", "")
-	v.SetDefault("TLS_KEY_FILE", "")
+	v.SetDefault("CERTIFICATE_EDGE_ID", "")
+	v.SetDefault("CERTIFICATE_MANAGEMENT_ENABLED", false)
+	v.SetDefault("EDGE_PUBLIC_IP", "")
+	v.SetDefault("EDGE_REGION", "")
+	v.SetDefault("CERTIFICATE_CACHE_DIR", "")
+	v.SetDefault("CERTIFICATE_ISSUING_CA_FILE", "")
 	v.SetDefault("CONTROL_PANEL_URL", "http://127.0.0.1:9001")
 	v.SetDefault("NATS_URL", "nats://127.0.0.1:4222")
 	v.SetDefault("EDGE_SERVICE_TOKEN", "local-edge-service-token")

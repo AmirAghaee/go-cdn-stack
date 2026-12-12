@@ -34,7 +34,12 @@ func NewPublic(address string, handler *cachehttp.Handler, limits Limits) *http.
 	return newServer(address, router, limits)
 }
 
-func NewInternal(address string, readiness Readiness, limits Limits) *http.Server {
+type Observations struct {
+	Route             http.HandlerFunc
+	HostnameReadiness http.HandlerFunc
+}
+
+func NewInternal(address string, readiness Readiness, limits Limits, observations ...Observations) *http.Server {
 	router := newRouter(limits.MaxConcurrentRequests)
 	// Forwarding trust is handled explicitly by the HTTP adapter.
 	_ = router.SetTrustedProxies(nil)
@@ -49,6 +54,14 @@ func NewInternal(address string, readiness Readiness, limits Limits) *http.Serve
 		c.JSON(http.StatusOK, gin.H{"status": "ready"})
 	})
 	router.GET("/metrics", gin.WrapH(promhttp.Handler()))
+	if len(observations) > 0 {
+		if observations[0].Route != nil {
+			router.GET("/internal/v1/cdn-route", gin.WrapH(observations[0].Route))
+		}
+		if observations[0].HostnameReadiness != nil {
+			router.GET("/internal/v1/hostname-ready", gin.WrapH(observations[0].HostnameReadiness))
+		}
+	}
 	return newServer(address, router, limits)
 }
 

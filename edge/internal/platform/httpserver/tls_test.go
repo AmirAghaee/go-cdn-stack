@@ -21,42 +21,11 @@ import (
 	cachehttp "github.com/AmirAghaee/go-cdn-stack/edge/internal/cache/httpapi"
 )
 
-func TestLoadPublicTLS(t *testing.T) {
-	certFile, keyFile := writeTestTLSFiles(t)
-	_, otherKey := writeTestTLSFiles(t)
-	badPEM := filepath.Join(t.TempDir(), "malformed.pem")
-	if err := os.WriteFile(badPEM, []byte("not PEM"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	for _, tt := range []struct {
-		name, certFile, keyFile, wantError string
-	}{
-		{name: "HTTP defaults"},
-		{name: "certificate only", certFile: certFile, wantError: "must both be set"},
-		{name: "key only", keyFile: keyFile, wantError: "must both be set"},
-		{name: "unreadable certificate", certFile: certFile + ".missing", keyFile: keyFile, wantError: "load public TLS"},
-		{name: "malformed PEM", certFile: badPEM, keyFile: keyFile, wantError: "load public TLS"},
-		{name: "mismatched key", certFile: certFile, keyFile: otherKey, wantError: "private key does not match public key"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg, err := LoadPublicTLS(tt.certFile, tt.keyFile)
-			if tt.wantError == "" {
-				if err != nil || cfg != nil {
-					t.Fatalf("HTTP defaults = %v, %v; want nil, nil", cfg, err)
-				}
-				return
-			}
-			if cfg != nil || err == nil || !strings.Contains(err.Error(), tt.wantError) {
-				t.Fatalf("TLS configuration = %v, %v; want error containing %q", cfg, err, tt.wantError)
-			}
-		})
-	}
-}
-
 func TestPublicTLSRoutesProxyRequests(t *testing.T) {
 	certFile, keyFile := writeTestTLSFiles(t)
-	cfg, err := LoadPublicTLS(certFile, keyFile)
+	volume := t.TempDir()
+	writeFixture(t, filepath.Join(volume, "app.cdn.test.pem"), certFile, keyFile)
+	_, cfg, err := NewCertificateFleet("http://panel:9001", "test-edge", strings.Repeat("x", 32), volume, certFile, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,6 +37,14 @@ func TestPublicTLSRoutesProxyRequests(t *testing.T) {
 	t.Cleanup(fixture.Close)
 
 	transport := fixture.Client().Transport.(*http.Transport)
+	pemData, err := os.ReadFile(certFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport.TLSClientConfig.RootCAs = x509.NewCertPool()
+	if !transport.TLSClientConfig.RootCAs.AppendCertsFromPEM(pemData) {
+		t.Fatal("could not trust the test certificate")
+	}
 	transport.TLSClientConfig.ServerName = "app.cdn.test"
 	transport.TLSClientConfig.MinVersion = tls.VersionTLS12
 	transport.TLSClientConfig.MaxVersion = tls.VersionTLS12
