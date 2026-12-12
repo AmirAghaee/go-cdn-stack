@@ -5,13 +5,19 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
+	"os/signal"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/AmirAghaee/go-cdn-stack/control-panel/internal/cdn"
 	cdnhttp "github.com/AmirAghaee/go-cdn-stack/control-panel/internal/cdn/httpapi"
 	cdnmongo "github.com/AmirAghaee/go-cdn-stack/control-panel/internal/cdn/mongostore"
 	cdnnats "github.com/AmirAghaee/go-cdn-stack/control-panel/internal/cdn/natspublisher"
+	fleethttp "github.com/AmirAghaee/go-cdn-stack/control-panel/internal/certificate/fleet/httpapi"
+	dnshttp "github.com/AmirAghaee/go-cdn-stack/control-panel/internal/dnszone/adapter/in/http"
 	"github.com/AmirAghaee/go-cdn-stack/control-panel/internal/edgehealth"
 	healthhttp "github.com/AmirAghaee/go-cdn-stack/control-panel/internal/edgehealth/httpapi"
 	healthmongo "github.com/AmirAghaee/go-cdn-stack/control-panel/internal/edgehealth/mongostore"
@@ -61,7 +67,23 @@ func main() {
 
 	identityService := identity.NewService(identitymongo.New(client.Database(cfg.DB)), tokenManager)
 	refreshNotifier := cdnnats.New(broker)
-	cdnService := cdn.NewService(cdnmongo.New(client.Database(cfg.DB)), refreshNotifier)
+	cdnStore := cdnmongo.New(client.Database(cfg.DB))
+	dnsService, err := configureDNS(cfg, client.Database(cfg.DB))
+	if err != nil {
+		log.Fatalf("initialize DNS management: %v", err)
+	}
+	fleetService, err := configureFleet(ctx, cfg, client.Database(cfg.DB), dnsService, cdnStore, broker)
+	if err != nil {
+		log.Fatalf("initialize certificate distribution: %v", err)
+	}
+	if fleetService != nil {
+		dnsService.SetEdgeTargets(fleetService)
+	}
+	var protection cdn.DNSProtection
+	if dnsService != nil {
+		protection = dnsService
+	}
+	cdnService := cdn.NewService(cdnStore, refreshNotifier, protection)
 	healthStore := healthmongo.New(client.Database(cfg.DB))
 	healthRecorder := edgehealth.NewRecorder(healthStore)
 	healthService := edgehealth.NewService(healthStore)
@@ -78,10 +100,46 @@ func main() {
 		identityhttp.ServiceAuth(cfg.EdgeServiceToken),
 		healthhttp.New(healthService),
 	)
-
+	workerContext, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	var workers sync.WaitGroup
+	if dnsService != nil {
+		dnshttp.New(dnsService).Register(router.Group("/api", identityhttp.Auth(tokenManager)))
+		workers.Go(func() {
+			dnsService.Run(workerContext, 5*time.Second, func(err error) { log.Printf("operation=reconcile_dns error=%q", err) })
+		})
+	}
+	server := &http.Server{Addr: cfg.AppURL, Handler: router, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second}
+	serverErrors := make(chan error, 1)
+	if fleetService != nil {
+		fleethttp.Register(router.Group("/api", identityhttp.Auth(tokenManager)), router.Group("/edge/v1/certificates"), fleetService)
+		workers.Go(func() {
+			fleetService.Run(workerContext, func(err error) { log.Printf("operation=manage_fleet_certificate error=%q", err) })
+		})
+	}
 	log.Printf("control panel listening on %s", cfg.AppURL)
-	if err := router.Run(cfg.AppURL); err != nil {
-		log.Fatalf("run HTTP server: %v", err)
+	go func() { serverErrors <- server.ListenAndServe() }()
+	var serveErr error
+	select {
+	case <-workerContext.Done():
+	case err := <-serverErrors:
+		if !errors.Is(err, http.ErrServerClosed) {
+			serveErr = err
+		}
+	}
+	stop()
+	shutdown, finish := context.WithTimeout(context.Background(), 10*time.Second)
+	defer finish()
+	if err := server.Shutdown(shutdown); err != nil {
+		log.Printf("shut down HTTP server: %v", err)
+	}
+	workers.Wait()
+	if err := client.Disconnect(shutdown); err != nil {
+		log.Printf("disconnect MongoDB: %v", err)
+	}
+	if serveErr != nil {
+		broker.Close()
+		log.Fatalf("run HTTP server: %v", serveErr)
 	}
 }
 

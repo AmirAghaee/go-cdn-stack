@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"log"
+	"strings"
 )
 
 var ErrExists = errors.New("cdn already exists")
+var ErrDNSProtected = errors.New("remove the published DNS record and wait for its previous TTL before retiring the CDN route")
 
 type Store interface {
 	Create(context.Context, *CDN) error
@@ -21,13 +23,22 @@ type RefreshNotifier interface {
 	NotifyRefresh(context.Context) error
 }
 
-type Service struct {
-	store    Store
-	notifier RefreshNotifier
+type DNSProtection interface {
+	WithCDNProtection(context.Context, func(blocked func(string) bool) error) error
 }
 
-func NewService(store Store, notifier RefreshNotifier) *Service {
-	return &Service{store: store, notifier: notifier}
+type Service struct {
+	store      Store
+	notifier   RefreshNotifier
+	protection DNSProtection
+}
+
+func NewService(store Store, notifier RefreshNotifier, protection ...DNSProtection) *Service {
+	service := &Service{store: store, notifier: notifier}
+	if len(protection) != 0 {
+		service.protection = protection[0]
+	}
+	return service
 }
 
 func (s *Service) Create(ctx context.Context, origin, domain string, isActive bool, cacheTTL uint) error {
@@ -53,7 +64,7 @@ func (s *Service) Get(ctx context.Context, id string) (*CDN, error) {
 
 func (s *Service) Update(ctx context.Context, id, origin, domain string, isActive bool, cacheTTL uint) error {
 	item := &CDN{Origin: origin, Domain: domain, IsActive: isActive, CacheTTL: cacheTTL}
-	if err := s.store.Update(ctx, id, item); err != nil {
+	if err := s.mutateExisting(ctx, id, item, func() error { return s.store.Update(ctx, id, item) }); err != nil {
 		return err
 	}
 	s.notifyRefresh(ctx)
@@ -61,11 +72,31 @@ func (s *Service) Update(ctx context.Context, id, origin, domain string, isActiv
 }
 
 func (s *Service) Delete(ctx context.Context, id string) error {
-	if err := s.store.Delete(ctx, id); err != nil {
+	if err := s.mutateExisting(ctx, id, nil, func() error { return s.store.Delete(ctx, id) }); err != nil {
 		return err
 	}
 	s.notifyRefresh(ctx)
 	return nil
+}
+
+func (s *Service) mutateExisting(ctx context.Context, id string, replacement *CDN, mutate func() error) error {
+	if s.protection == nil {
+		return mutate()
+	}
+	return s.protection.WithCDNProtection(ctx, func(blocked func(string) bool) error {
+		current, err := s.store.Get(ctx, id)
+		if err != nil {
+			return err
+		}
+		if current.IsActive && (replacement == nil || !replacement.IsActive || !sameHostname(current.Domain, replacement.Domain)) && blocked(current.Domain) {
+			return ErrDNSProtected
+		}
+		return mutate()
+	})
+}
+
+func sameHostname(a, b string) bool {
+	return strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(a), "."), strings.TrimSuffix(strings.TrimSpace(b), "."))
 }
 
 func (s *Service) Refresh(ctx context.Context) error {

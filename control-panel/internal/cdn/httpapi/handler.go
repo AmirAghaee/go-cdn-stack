@@ -81,6 +81,10 @@ func (h *Handler) update(c *gin.Context) {
 
 	err := h.service.Update(c.Request.Context(), c.Param("id"), body.Origin, body.Domain, body.IsActive, body.CacheTTL)
 	if err != nil {
+		if errors.Is(err, cdn.ErrDNSProtected) {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -89,6 +93,10 @@ func (h *Handler) update(c *gin.Context) {
 
 func (h *Handler) delete(c *gin.Context) {
 	if err := h.service.Delete(c.Request.Context(), c.Param("id")); err != nil {
+		if errors.Is(err, cdn.ErrDNSProtected) {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			return
+		}
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 		return
 	}
