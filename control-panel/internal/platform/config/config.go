@@ -23,6 +23,7 @@ type Config struct {
 	DNSZoneNameserver            string        `mapstructure:"DNS_ZONE_NAMESERVER"`
 	DNSZoneHostmaster            string        `mapstructure:"DNS_ZONE_HOSTMASTER"`
 	DNSZoneNameserverAddress     string        `mapstructure:"DNS_ZONE_NAMESERVER_ADDRESS"`
+	DNSManagedNameservers        string        `mapstructure:"DNS_MANAGED_NAMESERVERS"`
 	CertificateManagementEnabled bool          `mapstructure:"CERTIFICATE_MANAGEMENT_ENABLED"`
 	CertificateEncryptionKey     string        `mapstructure:"CERTIFICATE_ENCRYPTION_KEY"`
 	CertificateDirectory         string        `mapstructure:"CERTIFICATE_ACME_DIRECTORY_URL"`
@@ -50,6 +51,7 @@ func Load() *Config {
 	v.SetDefault("DNS_ZONE_NAMESERVER", "")
 	v.SetDefault("DNS_ZONE_HOSTMASTER", "")
 	v.SetDefault("DNS_ZONE_NAMESERVER_ADDRESS", "")
+	v.SetDefault("DNS_MANAGED_NAMESERVERS", "")
 	v.SetDefault("CERTIFICATE_MANAGEMENT_ENABLED", false)
 	v.SetDefault("CERTIFICATE_ENCRYPTION_KEY", "")
 	v.SetDefault("CERTIFICATE_ACME_DIRECTORY_URL", "https://acme-v02.api.letsencrypt.org/directory")

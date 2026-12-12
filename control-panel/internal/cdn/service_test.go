@@ -7,8 +7,6 @@ import (
 )
 
 type storeFake struct {
-	found     *CDN
-	findErr   error
 	createErr error
 	updateErr error
 	deleteErr error
@@ -20,12 +18,12 @@ func (f *storeFake) Create(_ context.Context, item *CDN) error {
 	return f.createErr
 }
 
-func (f *storeFake) List(context.Context) ([]*CDN, error)          { return nil, nil }
-func (f *storeFake) Get(context.Context, string) (*CDN, error)    { return nil, nil }
-func (f *storeFake) Update(context.Context, string, *CDN) error   { return f.updateErr }
-func (f *storeFake) Delete(context.Context, string) error         { return f.deleteErr }
-func (f *storeFake) FindByOrigin(context.Context, string) (*CDN, error) {
-	return f.found, f.findErr
+func (f *storeFake) List(context.Context) ([]*CDN, error)       { return nil, nil }
+func (f *storeFake) Get(context.Context, string) (*CDN, error)  { return nil, nil }
+func (f *storeFake) Update(context.Context, string, *CDN) error { return f.updateErr }
+func (f *storeFake) Delete(context.Context, string) error       { return f.deleteErr }
+func (f *storeFake) EnsureActive(context.Context, *CDN) (bool, error) {
+	return false, nil
 }
 
 type notifierFake struct {
@@ -39,7 +37,7 @@ func (f *notifierFake) NotifyRefresh(context.Context) error {
 }
 
 func TestCreateStoresCDNAndNotifiesEdges(t *testing.T) {
-	store := &storeFake{findErr: errors.New("not found")}
+	store := &storeFake{}
 	notifier := &notifierFake{}
 	service := NewService(store, notifier)
 
@@ -60,7 +58,7 @@ func TestCreateStoresCDNAndNotifiesEdges(t *testing.T) {
 
 func TestCreateDoesNotNotifyWhenStoreFails(t *testing.T) {
 	wantErr := errors.New("insert failed")
-	store := &storeFake{findErr: errors.New("not found"), createErr: wantErr}
+	store := &storeFake{createErr: wantErr}
 	notifier := &notifierFake{}
 	service := NewService(store, notifier)
 
@@ -74,7 +72,7 @@ func TestCreateDoesNotNotifyWhenStoreFails(t *testing.T) {
 }
 
 func TestCreateReportsExistingCDN(t *testing.T) {
-	store := &storeFake{found: &CDN{Origin: "https://origin.example"}}
+	store := &storeFake{createErr: ErrExists}
 	service := NewService(store, &notifierFake{})
 
 	err := service.Create(context.Background(), "https://origin.example", "cdn.example", true, 60)
@@ -84,7 +82,7 @@ func TestCreateReportsExistingCDN(t *testing.T) {
 }
 
 func TestMutationRemainsSuccessfulWhenNotificationFails(t *testing.T) {
-	store := &storeFake{findErr: errors.New("not found")}
+	store := &storeFake{}
 	notifier := &notifierFake{err: errors.New("NATS unavailable")}
 	service := NewService(store, notifier)
 

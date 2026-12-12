@@ -9,6 +9,8 @@ import (
 
 var ErrExists = errors.New("cdn already exists")
 var ErrDNSProtected = errors.New("remove the published DNS record and wait for its previous TTL before retiring the CDN route")
+var ErrDNSManaged = errors.New("edit this CDN route from its DNS record")
+var ErrNotFound = errors.New("CDN route not found")
 
 type Store interface {
 	Create(context.Context, *CDN) error
@@ -16,7 +18,7 @@ type Store interface {
 	Get(context.Context, string) (*CDN, error)
 	Update(context.Context, string, *CDN) error
 	Delete(context.Context, string) error
-	FindByOrigin(context.Context, string) (*CDN, error)
+	EnsureActive(context.Context, *CDN) (bool, error)
 }
 
 type RefreshNotifier interface {
@@ -24,7 +26,7 @@ type RefreshNotifier interface {
 }
 
 type DNSProtection interface {
-	WithCDNProtection(context.Context, func(blocked func(string) bool) error) error
+	WithRouteProtection(context.Context, string, func(retiring, managed bool) error) error
 }
 
 type Service struct {
@@ -42,15 +44,30 @@ func NewService(store Store, notifier RefreshNotifier, protection ...DNSProtecti
 }
 
 func (s *Service) Create(ctx context.Context, origin, domain string, isActive bool, cacheTTL uint) error {
-	if _, err := s.store.FindByOrigin(ctx, origin); err == nil {
-		return ErrExists
+	item, err := newRoute(origin, domain, isActive, cacheTTL)
+	if err != nil {
+		return err
 	}
-
-	item := &CDN{Origin: origin, Domain: domain, IsActive: isActive, CacheTTL: cacheTTL}
 	if err := s.store.Create(ctx, item); err != nil {
 		return err
 	}
 	s.notifyRefresh(ctx)
+	return nil
+}
+
+// EnsureActive is used by DNS after recording the revision that owns the route.
+func (s *Service) EnsureActive(ctx context.Context, hostname, origin string, cacheTTL uint) error {
+	item, err := newRoute(origin, hostname, true, cacheTTL)
+	if err != nil {
+		return err
+	}
+	changed, err := s.store.EnsureActive(ctx, item)
+	if err != nil {
+		return err
+	}
+	if changed {
+		s.notifyRefresh(ctx)
+	}
 	return nil
 }
 
@@ -63,7 +80,10 @@ func (s *Service) Get(ctx context.Context, id string) (*CDN, error) {
 }
 
 func (s *Service) Update(ctx context.Context, id, origin, domain string, isActive bool, cacheTTL uint) error {
-	item := &CDN{Origin: origin, Domain: domain, IsActive: isActive, CacheTTL: cacheTTL}
+	item, err := newRoute(origin, domain, isActive, cacheTTL)
+	if err != nil {
+		return err
+	}
 	if err := s.mutateExisting(ctx, id, item, func() error { return s.store.Update(ctx, id, item) }); err != nil {
 		return err
 	}
@@ -83,12 +103,22 @@ func (s *Service) mutateExisting(ctx context.Context, id string, replacement *CD
 	if s.protection == nil {
 		return mutate()
 	}
-	return s.protection.WithCDNProtection(ctx, func(blocked func(string) bool) error {
-		current, err := s.store.Get(ctx, id)
+	current, err := s.store.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	return s.protection.WithRouteProtection(ctx, current.Domain, func(retiring, managed bool) error {
+		latest, err := s.store.Get(ctx, id)
 		if err != nil {
 			return err
 		}
-		if current.IsActive && (replacement == nil || !replacement.IsActive || !sameHostname(current.Domain, replacement.Domain)) && blocked(current.Domain) {
+		if !sameHostname(current.Domain, latest.Domain) {
+			return ErrExists
+		}
+		if managed {
+			return ErrDNSManaged
+		}
+		if latest.IsActive && (replacement == nil || !replacement.IsActive || !sameHostname(latest.Domain, replacement.Domain)) && retiring {
 			return ErrDNSProtected
 		}
 		return mutate()

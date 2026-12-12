@@ -32,12 +32,12 @@ func (adminOnlyTokenVerifier) Verify(token string) (identity.Claims, error) {
 
 type snapshotStore struct{}
 
-func (snapshotStore) Create(context.Context, *cdn.CDN) error                 { return nil }
-func (snapshotStore) List(context.Context) ([]*cdn.CDN, error)               { return []*cdn.CDN{}, nil }
-func (snapshotStore) Get(context.Context, string) (*cdn.CDN, error)          { return nil, nil }
-func (snapshotStore) Update(context.Context, string, *cdn.CDN) error         { return nil }
-func (snapshotStore) Delete(context.Context, string) error                   { return nil }
-func (snapshotStore) FindByOrigin(context.Context, string) (*cdn.CDN, error) { return nil, nil }
+func (snapshotStore) Create(context.Context, *cdn.CDN) error               { return nil }
+func (snapshotStore) List(context.Context) ([]*cdn.CDN, error)             { return []*cdn.CDN{}, nil }
+func (snapshotStore) Get(context.Context, string) (*cdn.CDN, error)        { return nil, nil }
+func (snapshotStore) Update(context.Context, string, *cdn.CDN) error       { return nil }
+func (snapshotStore) Delete(context.Context, string) error                 { return nil }
+func (snapshotStore) EnsureActive(context.Context, *cdn.CDN) (bool, error) { return false, nil }
 
 func TestRegisterRequiresJWT(t *testing.T) {
 	gin.SetMode(gin.TestMode)

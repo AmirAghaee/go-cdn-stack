@@ -3,11 +3,14 @@ package mongostore
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/AmirAghaee/go-cdn-stack/control-panel/internal/cdn"
+	"github.com/AmirAghaee/go-cdn-stack/control-panel/internal/cdn/domain"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 type Store struct {
@@ -26,15 +29,62 @@ func New(db *mongo.Database) *Store {
 	return &Store{collection: db.Collection("cdns")}
 }
 
+func (s *Store) Initialize(ctx context.Context) error {
+	routes, err := s.List(ctx)
+	if err != nil {
+		return err
+	}
+	names := make(map[string]bool, len(routes))
+	for _, route := range routes {
+		name, err := domain.NormalizeHostname(route.Domain)
+		if err != nil || names[name] {
+			return fmt.Errorf("cannot normalize existing CDN hostname %q: invalid or duplicate", route.Domain)
+		}
+		names[name] = true
+	}
+	for _, route := range routes {
+		name, _ := domain.NormalizeHostname(route.Domain)
+		if name == route.Domain {
+			continue
+		}
+		route.Domain = name
+		if err := s.Update(ctx, route.ID, route); err != nil {
+			return fmt.Errorf("normalize existing CDN hostname: %w", err)
+		}
+	}
+	_, err = s.collection.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{{Key: "domain", Value: 1}}, Options: options.Index().SetUnique(true),
+	})
+	return err
+}
+
 func (s *Store) Create(ctx context.Context, item *cdn.CDN) error {
 	_, err := s.collection.InsertOne(ctx, fromCDN(item))
-	return err
+	return writeError("insert CDN route", err)
+}
+
+func (s *Store) EnsureActive(ctx context.Context, item *cdn.CDN) (bool, error) {
+	result, err := s.collection.UpdateOne(ctx, bson.M{"domain": item.Domain}, bson.M{"$set": fromCDN(item)}, options.Update().SetUpsert(true))
+	if err != nil {
+		return false, writeError("ensure active CDN route", err)
+	}
+	return result.ModifiedCount+result.UpsertedCount != 0, nil
+}
+
+func writeError(operation string, err error) error {
+	if mongo.IsDuplicateKeyError(err) {
+		return cdn.ErrExists
+	}
+	if err != nil {
+		return fmt.Errorf("%s: %w", operation, err)
+	}
+	return nil
 }
 
 func (s *Store) List(ctx context.Context) ([]*cdn.CDN, error) {
 	cursor, err := s.collection.Find(ctx, bson.M{})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("list CDN routes: %w", err)
 	}
 	defer cursor.Close(ctx)
 
@@ -47,7 +97,7 @@ func (s *Store) List(ctx context.Context) ([]*cdn.CDN, error) {
 		items = append(items, doc.toCDN())
 	}
 	if err := cursor.Err(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read CDN routes: %w", err)
 	}
 	return items, nil
 }
@@ -55,12 +105,22 @@ func (s *Store) List(ctx context.Context) ([]*cdn.CDN, error) {
 func (s *Store) Get(ctx context.Context, id string) (*cdn.CDN, error) {
 	oid, err := primitive.ObjectIDFromHex(id)
 	if err != nil {
-		return nil, err
+		return nil, cdn.ErrNotFound
 	}
+	return s.find(ctx, bson.M{"_id": oid})
+}
 
+func (s *Store) FindByHostname(ctx context.Context, hostname string) (*cdn.CDN, error) {
+	return s.find(ctx, bson.M{"domain": hostname})
+}
+
+func (s *Store) find(ctx context.Context, filter bson.M) (*cdn.CDN, error) {
 	var doc document
-	if err := s.collection.FindOne(ctx, bson.M{"_id": oid}).Decode(&doc); err != nil {
-		return nil, err
+	if err := s.collection.FindOne(ctx, filter).Decode(&doc); err != nil {
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return nil, cdn.ErrNotFound
+		}
+		return nil, fmt.Errorf("get CDN route: %w", err)
 	}
 	return doc.toCDN(), nil
 }
@@ -68,40 +128,38 @@ func (s *Store) Get(ctx context.Context, id string) (*cdn.CDN, error) {
 func (s *Store) Update(ctx context.Context, id string, item *cdn.CDN) error {
 	oid, err := primitive.ObjectIDFromHex(id)
 	if err != nil {
-		return err
+		return cdn.ErrNotFound
 	}
 
-	_, err = s.collection.UpdateOne(ctx, bson.M{"_id": oid}, bson.M{"$set": bson.M{
+	result, err := s.collection.UpdateOne(ctx, bson.M{"_id": oid}, bson.M{"$set": bson.M{
 		"origin":    item.Origin,
 		"domain":    item.Domain,
 		"is_active": item.IsActive,
 		"cache_ttl": item.CacheTTL,
 	}})
-	return err
+	if err != nil {
+		return writeError("update CDN route", err)
+	}
+	if result.MatchedCount != 1 {
+		return cdn.ErrNotFound
+	}
+	return nil
 }
 
 func (s *Store) Delete(ctx context.Context, id string) error {
 	oid, err := primitive.ObjectIDFromHex(id)
 	if err != nil {
-		return err
+		return cdn.ErrNotFound
 	}
 
 	result, err := s.collection.DeleteOne(ctx, bson.M{"_id": oid})
 	if err != nil {
-		return err
+		return fmt.Errorf("delete CDN route: %w", err)
 	}
 	if result.DeletedCount == 0 {
-		return errors.New("not found")
+		return cdn.ErrNotFound
 	}
 	return nil
-}
-
-func (s *Store) FindByOrigin(ctx context.Context, origin string) (*cdn.CDN, error) {
-	var doc document
-	if err := s.collection.FindOne(ctx, bson.M{"origin": origin}).Decode(&doc); err != nil {
-		return nil, err
-	}
-	return doc.toCDN(), nil
 }
 
 func fromCDN(item *cdn.CDN) document {

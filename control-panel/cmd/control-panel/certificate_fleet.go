@@ -26,32 +26,26 @@ import (
 )
 
 type cdnRoutes interface {
-	List(context.Context) ([]*cdn.CDN, error)
+	FindByHostname(context.Context, string) (*cdn.CDN, error)
 }
 
 type fleetRoutes struct {
 	routes cdnRoutes
-	dns    *application.Service
+	dns    *application.Catalog
 }
 
 func (r fleetRoutes) Hash(ctx context.Context, hostname string) (string, error) {
 	if !r.dns.OwnsHost(hostname) {
 		return "", nil
 	}
-	items, err := r.routes.List(ctx)
+	matched, err := r.routes.FindByHostname(ctx, hostname)
+	if errors.Is(err, cdn.ErrNotFound) {
+		return "", nil
+	}
 	if err != nil {
 		return "", err
 	}
-	var matched *cdn.CDN
-	for _, item := range items {
-		if strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(item.Domain), "."), hostname) {
-			if matched != nil {
-				return "", nil
-			}
-			matched = item
-		}
-	}
-	if matched == nil || !matched.IsActive {
+	if !matched.IsActive {
 		return "", nil
 	}
 	tuple := fmt.Sprintf("%q\n%q\n%q\n%t\n%d", matched.ID, hostname, strings.TrimRight(matched.Origin, "/"), matched.IsActive, matched.CacheTTL)
@@ -60,7 +54,7 @@ func (r fleetRoutes) Hash(ctx context.Context, hostname string) (string, error) 
 
 type fleetPublisher interface{ Publish(string, string) error }
 
-func configureFleet(ctx context.Context, cfg *config.Config, db *mongo.Database, dns *application.Service, routes cdnRoutes, bus fleetPublisher) (*fleet.Service, error) {
+func configureFleet(ctx context.Context, cfg *config.Config, db *mongo.Database, dns *application.Catalog, routes cdnRoutes, bus fleetPublisher) (*fleet.Service, error) {
 	if !cfg.CertificateManagementEnabled {
 		return nil, nil
 	}

@@ -68,7 +68,10 @@ func main() {
 	identityService := identity.NewService(identitymongo.New(client.Database(cfg.DB)), tokenManager)
 	refreshNotifier := cdnnats.New(broker)
 	cdnStore := cdnmongo.New(client.Database(cfg.DB))
-	dnsService, err := configureDNS(cfg, client.Database(cfg.DB))
+	if err := cdnStore.Initialize(ctx); err != nil {
+		log.Fatalf("initialize CDN route store: %v", err)
+	}
+	dnsService, err := configureDNS(ctx, cfg, client.Database(cfg.DB))
 	if err != nil {
 		log.Fatalf("initialize DNS management: %v", err)
 	}
@@ -76,14 +79,14 @@ func main() {
 	if err != nil {
 		log.Fatalf("initialize certificate distribution: %v", err)
 	}
-	if fleetService != nil {
-		dnsService.SetEdgeTargets(fleetService)
-	}
 	var protection cdn.DNSProtection
 	if dnsService != nil {
 		protection = dnsService
 	}
 	cdnService := cdn.NewService(cdnStore, refreshNotifier, protection)
+	if fleetService != nil {
+		dnsService.SetProxy(fleetService, dnsProxyRoutes{cdn: cdnService, fleet: fleetService})
+	}
 	healthStore := healthmongo.New(client.Database(cfg.DB))
 	healthRecorder := edgehealth.NewRecorder(healthStore)
 	healthService := edgehealth.NewService(healthStore)

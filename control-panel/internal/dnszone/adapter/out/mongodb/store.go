@@ -18,11 +18,17 @@ type Store struct {
 }
 
 type recordDocument struct {
-	Owner  string   `bson:"owner"`
-	Type   string   `bson:"type"`
-	TTL    uint32   `bson:"ttl"`
-	Values []string `bson:"values"`
-	Route  string   `bson:"route,omitempty"`
+	Owner  string         `bson:"owner"`
+	Type   string         `bson:"type"`
+	TTL    uint32         `bson:"ttl"`
+	Values []string       `bson:"values"`
+	Route  string         `bson:"route,omitempty"`
+	Proxy  *proxyDocument `bson:"proxy,omitempty"`
+}
+
+type proxyDocument struct {
+	Origin   string `bson:"origin"`
+	CacheTTL uint   `bson:"cache_ttl"`
 }
 
 type revisionDocument struct {
@@ -58,10 +64,20 @@ type document struct {
 	ChallengeDirty   bool                 `bson:"challenge_dirty"`
 	PublishedTargets map[string][]string  `bson:"published_targets"`
 	Retirements      []retirementDocument `bson:"retirements,omitempty"`
+	Preparing        bool                 `bson:"preparing,omitempty"`
+	RestoreRoutes    bool                 `bson:"restore_routes,omitempty"`
 }
 
 func New(db *mongo.Database) *Store {
 	return &Store{zones: db.Collection("dns_zones")}
+}
+
+func (s *Store) Purge(ctx context.Context, zone string) error {
+	_, err := s.zones.DeleteOne(ctx, bson.M{"_id": zone})
+	if err != nil {
+		return fmt.Errorf("purge DNS zone revisions: %w", err)
+	}
+	return nil
 }
 
 func (s *Store) Load(ctx context.Context, zone string) (application.State, error) {
@@ -75,6 +91,7 @@ func (s *Store) Load(ctx context.Context, zone string) (application.State, error
 	state := application.State{
 		Generation: data.Generation, Desired: data.Desired.value(), Published: data.Published.value(),
 		Serial: data.Serial, LastError: data.LastError, ChallengeDirty: data.ChallengeDirty, PublishedTargets: data.PublishedTargets,
+		Preparing: data.Preparing, RestoreRoutes: data.RestoreRoutes,
 	}
 	if data.Previous != nil {
 		previous := data.Previous.value()
@@ -100,6 +117,7 @@ func (s *Store) Save(ctx context.Context, zone string, state application.State) 
 		Zone: zone, Generation: state.Generation + 1,
 		Desired: revisionFrom(state.Desired), Published: revisionFrom(state.Published),
 		Serial: state.Serial, LastError: state.LastError, ChallengeDirty: state.ChallengeDirty, PublishedTargets: state.PublishedTargets,
+		Preparing: state.Preparing, RestoreRoutes: state.RestoreRoutes,
 	}
 	if state.Previous != nil {
 		previous := revisionFrom(*state.Previous)
@@ -131,7 +149,11 @@ func (s *Store) Save(ctx context.Context, zone string, state application.State) 
 func revisionFrom(revision application.Revision) revisionDocument {
 	records := make([]recordDocument, 0, len(revision.Records))
 	for _, record := range revision.Records {
-		records = append(records, recordDocument(record))
+		doc := recordDocument{Owner: record.Owner, Type: record.Type, TTL: record.TTL, Values: record.Values, Route: record.Route}
+		if record.Proxy != nil {
+			doc.Proxy = &proxyDocument{Origin: record.Proxy.Origin, CacheTTL: record.Proxy.CacheTTL}
+		}
+		records = append(records, doc)
 	}
 	return revisionDocument{Number: revision.Number, Records: records}
 }
@@ -139,7 +161,11 @@ func revisionFrom(revision application.Revision) revisionDocument {
 func (revision revisionDocument) value() application.Revision {
 	records := make([]domain.RecordSet, 0, len(revision.Records))
 	for _, record := range revision.Records {
-		records = append(records, domain.RecordSet(record))
+		item := domain.RecordSet{Owner: record.Owner, Type: record.Type, TTL: record.TTL, Values: record.Values, Route: record.Route}
+		if record.Proxy != nil {
+			item.Proxy = &domain.ProxyConfig{Origin: record.Proxy.Origin, CacheTTL: record.Proxy.CacheTTL}
+		}
+		records = append(records, item)
 	}
 	return application.Revision{Number: revision.Number, Records: records}
 }

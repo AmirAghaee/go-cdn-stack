@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -21,6 +22,12 @@ type RecordSet struct {
 	TTL    uint32
 	Values []string
 	Route  string
+	Proxy  *ProxyConfig
+}
+
+type ProxyConfig struct {
+	Origin   string
+	CacheTTL uint
 }
 
 type Answer struct {
@@ -36,10 +43,46 @@ type Challenge struct {
 }
 
 type Zone struct {
-	Name              string
-	Nameserver        string
-	Hostmaster        string
-	NameserverAddress netip.Addr
+	Name                  string
+	Nameserver            string
+	Hostmaster            string
+	NameserverAddress     netip.Addr
+	AdditionalNameservers []string
+}
+
+func ZoneName(name string) (string, error) {
+	name, ok := canonicalName(name, false)
+	if !ok || strings.Count(name, ".") < 2 {
+		return "", fmt.Errorf("%w: invalid zone name", ErrInvalid)
+	}
+	return name, nil
+}
+
+func ManagedZone(name string, nameservers []string) (Zone, error) {
+	name, err := ZoneName(name)
+	if err != nil {
+		return Zone{}, err
+	}
+	zone := Zone{Name: name, Hostmaster: "hostmaster." + name}
+	var servers []string
+	for _, ns := range nameservers {
+		ns, err := ZoneName(ns)
+		if err != nil || zone.contains(ns) {
+			return Zone{}, fmt.Errorf("%w: shared nameservers must be outside the managed zone", ErrInvalid)
+		}
+		if !slices.Contains(servers, ns) {
+			servers = append(servers, ns)
+		}
+	}
+	if len(servers) == 0 {
+		return Zone{}, fmt.Errorf("%w: a shared nameserver is required", ErrInvalid)
+	}
+	zone.Nameserver, zone.AdditionalNameservers = servers[0], servers[1:]
+	return zone, nil
+}
+
+func (z Zone) Nameservers() []string {
+	return append([]string{z.Nameserver}, z.AdditionalNameservers...)
 }
 
 func LocalZone() Zone {
@@ -52,11 +95,11 @@ func LocalZone() Zone {
 func ConfiguredZone(name, ns, hostmaster, nsIP string) (Zone, error) {
 	zone := LocalZone()
 	var err error
-	var ok bool
-	zone.Name, ok = canonicalName(name, false)
-	if !ok || strings.Count(zone.Name, ".") < 2 {
-		return Zone{}, fmt.Errorf("%w: invalid zone name", ErrInvalid)
+	zone.Name, err = ZoneName(name)
+	if err != nil {
+		return Zone{}, err
 	}
+	var ok bool
 	zone.Nameserver, ok = canonicalName(ns, false)
 	if !ok || !strings.HasSuffix(zone.Nameserver, "."+zone.Name) {
 		return Zone{}, fmt.Errorf("%w: nameserver must be in the managed zone", ErrInvalid)
@@ -95,6 +138,7 @@ func (z Zone) Normalize(records []RecordSet) ([]RecordSet, error) {
 	}
 	result := make([]RecordSet, 0, len(records))
 	types := make(map[string]map[string]bool)
+	proxied := make(map[string]bool)
 	for _, record := range records {
 		item, err := z.normalizeRecord(record)
 		if err != nil {
@@ -112,6 +156,10 @@ func (z Zone) Normalize(records []RecordSet) ([]RecordSet, error) {
 			return nil, fmt.Errorf("%w: CNAME cannot coexist with other types at %s", ErrInvalid, item.Owner)
 		}
 		ownerTypes[item.Type] = true
+		proxied[item.Owner] = proxied[item.Owner] || item.Route != ""
+		if ownerTypes["AAAA"] && proxied[item.Owner] {
+			return nil, fmt.Errorf("%w: remove the AAAA record at %s before proxying its A record", ErrInvalid, item.Owner)
+		}
 		result = append(result, item)
 	}
 	return result, nil
@@ -131,19 +179,28 @@ func (z Zone) normalizeRecord(record RecordSet) (RecordSet, error) {
 	}
 	record.Owner = owner
 	record.Type = strings.ToUpper(strings.TrimSpace(record.Type))
-	if record.Type != "A" && record.Type != "AAAA" && record.Type != "CNAME" && record.Type != "TXT" {
+	if record.Type != "A" && record.Type != "AAAA" && record.Type != "CNAME" && record.Type != "TXT" && record.Type != "MX" {
 		return RecordSet{}, fmt.Errorf("%w: unsupported record type %q", ErrInvalid, record.Type)
 	}
 	if record.TTL < MinTTL || record.TTL > MaxTTL {
 		return RecordSet{}, fmt.Errorf("%w: TTL must be between %d and %d seconds", ErrInvalid, MinTTL, MaxTTL)
 	}
+	if record.Proxy != nil {
+		config := *record.Proxy
+		record.Proxy = &config
+		if record.Route == "" {
+			record.Route = owner
+		}
+	}
 	if record.Route != "" {
 		route, ok := canonicalName(record.Route, false)
-		if !ok || route != owner || record.Type != "A" || len(record.Values) != 0 {
+		if !ok || route != owner || record.Type != "A" || (record.Proxy == nil && len(record.Values) != 0) {
 			return RecordSet{}, fmt.Errorf("%w: a proxied A record needs a matching CDN hostname and no destination values", ErrInvalid)
 		}
 		record.Route = strings.TrimSuffix(route, ".")
-		return record, nil
+		if len(record.Values) == 0 {
+			return record, nil
+		}
 	}
 	if len(record.Values) == 0 || len(record.Values) > 16 {
 		return RecordSet{}, fmt.Errorf("%w: each DNS-only set needs 1 to 16 values", ErrInvalid)
@@ -174,14 +231,27 @@ func recordValue(kind, owner, value string) (string, bool) {
 		return name, ok && name != owner && strings.Count(name, ".") >= 2
 	case "TXT":
 		return value, len(value) <= 255
+	case "MX":
+		fields := strings.Fields(value)
+		if len(fields) != 2 {
+			return "", false
+		}
+		priority, err := strconv.ParseUint(fields[0], 10, 16)
+		target, ok := canonicalName(fields[1], false)
+		if fields[1] == "." && priority == 0 {
+			target, ok = ".", true
+		}
+		return fmt.Sprintf("%d %s", priority, target), err == nil && ok
 	}
 	return "", false
 }
 
 func (z Zone) Render(records []RecordSet, challenges []Challenge, targets map[string][]string) ([]Answer, error) {
 	answers := []Answer{
-		{Owner: z.Name, Type: "NS", TTL: 60, Values: []string{z.Nameserver}},
-		{Owner: z.Nameserver, Type: "A", TTL: 60, Values: []string{z.NameserverAddress.String()}},
+		{Owner: z.Name, Type: "NS", TTL: 60, Values: z.Nameservers()},
+	}
+	if z.NameserverAddress.IsValid() {
+		answers = append(answers, Answer{Owner: z.Nameserver, Type: "A", TTL: 60, Values: []string{z.NameserverAddress.String()}})
 	}
 	for _, item := range records {
 		values := slices.Clone(item.Values)

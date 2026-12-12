@@ -5,20 +5,23 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math/rand/v2"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	cdndomain "github.com/AmirAghaee/go-cdn-stack/control-panel/internal/cdn/domain"
 	"github.com/AmirAghaee/go-cdn-stack/control-panel/internal/dnszone/domain"
 )
 
 var (
-	ErrMissing  = errors.New("DNS zone state not initialized")
-	ErrConflict = errors.New("DNS zone revision changed or a publication is pending")
-	ErrUnready  = errors.New("proxied CDN route has no ready public edge")
-	ErrPublish  = errors.New("DNS publication is pending reconciliation")
-	ErrRejected = errors.New("PowerDNS rejected the candidate record sets")
+	ErrMissing       = errors.New("DNS zone state not initialized")
+	ErrConflict      = errors.New("DNS zone revision changed or a publication is pending")
+	ErrUnready       = errors.New("proxied CDN route has no ready public edge")
+	ErrPublish       = errors.New("DNS publication is pending reconciliation")
+	ErrRejected      = errors.New("PowerDNS rejected the candidate record sets")
+	ErrPreparing     = errors.New("DNS revision is waiting for its proxy routes")
+	ErrProxyDisabled = errors.New("proxy provisioning requires managed certificates")
 )
 
 type Revision struct {
@@ -43,11 +46,14 @@ type State struct {
 	ChallengeDirty   bool
 	RetireAfter      map[string]time.Time
 	PublishedTargets map[string][]string
+	Preparing        bool
+	RestoreRoutes    bool
 }
 
 type Store interface {
 	Load(context.Context, string) (State, error)
 	Save(context.Context, string, State) error
+	Purge(context.Context, string) error
 }
 
 type ServedZone struct {
@@ -65,12 +71,18 @@ type EdgeTargets interface {
 	ReadyAddresses(context.Context, []string) (map[string][]string, error)
 }
 
+type ProxyRoutes interface {
+	EnsureProxy(context.Context, string, domain.ProxyConfig) error
+}
+
 type Service struct {
 	zone      domain.Zone
 	store     Store
 	publisher Publisher
 	edge      EdgeTargets
+	proxy     ProxyRoutes
 	gate      chan struct{}
+	deleting  atomic.Bool
 	now       func() time.Time
 }
 
@@ -78,18 +90,32 @@ func New(zone domain.Zone, store Store, publisher Publisher, edge EdgeTargets) *
 	return &Service{zone: zone, store: store, publisher: publisher, edge: edge, gate: make(chan struct{}, 1), now: time.Now}
 }
 
-// SetEdgeTargets wires the fleet before the service starts handling requests.
-func (s *Service) SetEdgeTargets(verifier EdgeTargets) { s.edge = verifier }
-
-func (s *Service) OwnsHost(host string) bool { return s.zone.OwnsHost(host) }
-
 type View struct {
 	Zone    string
 	State   State
 	Answers []domain.Answer
 }
 
+func (v View) ProxyStatus(record domain.RecordSet) string {
+	if record.Route == "" {
+		return ""
+	}
+	if !usesRoute(v.State.Published, record.Route) || proxyChanged(v.State.Published, record) {
+		if v.State.Pending != nil || v.State.Preparing {
+			return "preparing"
+		}
+		return "draft"
+	}
+	if len(v.State.PublishedTargets[record.Route]) == 0 {
+		return "unavailable"
+	}
+	return "active"
+}
+
 func (s *Service) Get(ctx context.Context) (View, error) {
+	if s.deleting.Load() {
+		return View{}, ErrZoneDeleting
+	}
 	state, err := s.load(ctx)
 	if err != nil {
 		return View{}, err
@@ -99,15 +125,38 @@ func (s *Service) Get(ctx context.Context) (View, error) {
 }
 
 func (s *Service) Edit(ctx context.Context, expected int64, records []domain.RecordSet) error {
+	return s.SaveRecords(ctx, expected, records, false)
+}
+
+func (s *Service) SaveRecords(ctx context.Context, expected int64, records []domain.RecordSet, publish bool) error {
 	records, err := s.zone.Normalize(records)
 	if err != nil {
 		return err
 	}
+	for _, record := range records {
+		if record.Proxy != nil {
+			config := *record.Proxy
+			config.Origin = strings.TrimSpace(config.Origin)
+			if err := cdndomain.ValidateOrigin(record.Route, config.Origin, config.CacheTTL); err != nil {
+				return fmt.Errorf("%w: %w", domain.ErrInvalid, err)
+			}
+			record.Proxy.Origin = config.Origin
+		}
+	}
 	return s.change(ctx, func(state *State) error {
-		if state.Desired.Number != expected {
+		if state.Desired.Number != expected || state.Pending != nil {
 			return ErrConflict
 		}
+		if publish && state.Published.Number != state.Desired.Number {
+			return ErrConflict
+		}
+		state.RestoreRoutes = state.RestoreRoutes || state.Preparing
+		state.Preparing = false
+		state.LastError = ""
 		state.Desired = Revision{Number: expected + 1, Records: records}
+		if publish {
+			return s.startPublication(ctx, state, state.Desired)
+		}
 		return s.save(ctx, state)
 	})
 }
@@ -126,7 +175,7 @@ func (s *Service) Publish(ctx context.Context, expected int64) error {
 		if state.Published.Number == expected {
 			return nil
 		}
-		return s.beginPublication(ctx, state, state.Desired)
+		return s.startPublication(ctx, state, state.Desired)
 	})
 }
 
@@ -135,8 +184,27 @@ func (s *Service) Rollback(ctx context.Context, expected int64) error {
 		if state.Desired.Number != expected || state.Pending != nil || state.Previous == nil {
 			return ErrConflict
 		}
-		return s.beginPublication(ctx, state, Revision{Number: expected + 1, Records: state.Previous.Records})
+		return s.startPublication(ctx, state, Revision{Number: expected + 1, Records: state.Previous.Records})
 	})
+}
+
+func (s *Service) startPublication(ctx context.Context, state *State, revision Revision) error {
+	if state.Preparing && revision.Number == state.Desired.Number {
+		return ErrPreparing
+	}
+	if state.Preparing || state.RestoreRoutes || len(changedProxies(state.Published, revision)) > 0 {
+		if s.proxy == nil {
+			return ErrProxyDisabled
+		}
+		state.Desired = revision
+		state.Preparing = true
+		state.LastError = ""
+		if err := s.save(ctx, state); err != nil {
+			return err
+		}
+		return ErrPreparing
+	}
+	return s.beginPublication(ctx, state, revision)
 }
 
 func (s *Service) beginPublication(ctx context.Context, state *State, revision Revision) error {
@@ -144,7 +212,11 @@ func (s *Service) beginPublication(ctx context.Context, state *State, revision R
 	if err != nil {
 		return err
 	}
-	if err := requireNewTargets(state.Published, revision, targets); err != nil {
+	return s.beginVerifiedPublication(ctx, state, revision, targets)
+}
+
+func (s *Service) beginVerifiedPublication(ctx context.Context, state *State, revision Revision, targets map[string][]string) error {
+	if err := requireReadyTargets(state.Published, revision, targets); err != nil {
 		return errors.Join(err, s.saveFailure(ctx, state, "A new proxied hostname needs a publicly reachable edge with its route and certificate"))
 	}
 	if _, err := s.zone.Render(revision.Records, state.Challenges, targets); err != nil {
@@ -152,6 +224,7 @@ func (s *Service) beginPublication(ctx context.Context, state *State, revision R
 	}
 	state.Desired = revision
 	state.Pending = &Publication{Revision: revision}
+	state.Preparing = false
 	state.LastError = ""
 	if err := s.save(ctx, state); err != nil {
 		return err
@@ -164,7 +237,7 @@ func (s *Service) publishPending(ctx context.Context, state *State) error {
 	if err != nil {
 		return s.publicationFailure(ctx, state, err)
 	}
-	if err := requireNewTargets(state.Published, state.Pending.Revision, targets); err != nil {
+	if err := requireReadyTargets(state.Published, state.Pending.Revision, targets); err != nil {
 		return s.publicationFailure(ctx, state, err)
 	}
 	return s.applyPublication(ctx, state, targets)
@@ -192,6 +265,7 @@ func (s *Service) applyPublication(ctx context.Context, state *State, targets ma
 		writeErr := s.publisher.Replace(ctx, actual, answers)
 		actual, err = s.publisher.Read(ctx)
 		if errors.Is(writeErr, ErrRejected) && err == nil && actual.Serial == before {
+			state.RestoreRoutes = len(changedProxies(state.Published, pending.Revision)) > 0
 			state.Pending = nil
 			return errors.Join(fmt.Errorf("%w: %w", domain.ErrInvalid, ErrRejected), s.saveFailure(ctx, state, ErrRejected.Error()))
 		}
@@ -208,20 +282,24 @@ func (s *Service) applyPublication(ctx context.Context, state *State, targets ma
 	state.PublishedTargets = targets
 	state.Previous = &previous
 	state.Pending = nil
+	state.RestoreRoutes = false
 	state.Serial = actual.Serial
 	state.LastError = ""
 	state.ChallengeDirty = false
 	return s.save(ctx, state)
 }
 
-func (s *Service) WithCDNProtection(ctx context.Context, change func(blocked func(string) bool) error) error {
+func (s *Service) withRouteProtection(ctx context.Context, host string, change func(retiring, managed bool) error) error {
 	return s.change(ctx, func(state *State) error {
-		return change(func(host string) bool {
-			host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-			return usesRoute(state.Published, host) ||
-				state.Pending != nil && usesRoute(state.Pending.Revision, host) ||
-				s.now().Before(state.RetireAfter[host])
-		})
+		host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+		retiring := usesRoute(state.Published, host) ||
+			state.Pending != nil && usesRoute(state.Pending.Revision, host) ||
+			state.Preparing && usesRoute(state.Desired, host) ||
+			s.now().Before(state.RetireAfter[host])
+		managed := proxyConfig(state.Published, host) != nil ||
+			state.Pending != nil && proxyConfig(state.Pending.Revision, host) != nil ||
+			state.Preparing && proxyConfig(state.Desired, host) != nil
+		return change(retiring, managed)
 	})
 }
 
@@ -306,13 +384,63 @@ func (s *Service) targets(ctx context.Context, revision Revision) (map[string][]
 	return s.edge.ReadyAddresses(ctx, hosts)
 }
 
-func requireNewTargets(current, next Revision, targets map[string][]string) error {
+func requireReadyTargets(current, next Revision, targets map[string][]string) error {
 	for _, record := range next.Records {
-		if record.Route != "" && !usesRoute(current, record.Route) && len(targets[record.Route]) == 0 {
+		if record.Route != "" && (!usesRoute(current, record.Route) || proxyChanged(current, record)) && len(targets[record.Route]) == 0 {
 			return fmt.Errorf("%w: %s", ErrUnready, record.Route)
 		}
 	}
 	return nil
+}
+
+func proxyConfig(revision Revision, host string) *domain.ProxyConfig {
+	for _, record := range revision.Records {
+		if record.Route == host {
+			return record.Proxy
+		}
+	}
+	return nil
+}
+
+func proxyChanged(current Revision, record domain.RecordSet) bool {
+	if record.Proxy == nil {
+		return false
+	}
+	previous := proxyConfig(current, record.Route)
+	return previous == nil || *previous != *record.Proxy
+}
+
+func changedProxies(current, next Revision) []domain.RecordSet {
+	var changed []domain.RecordSet
+	for _, record := range next.Records {
+		if proxyChanged(current, record) {
+			changed = append(changed, record)
+		}
+	}
+	return changed
+}
+
+func (s *Service) preparePublication(ctx context.Context, state *State) error {
+	if s.proxy == nil {
+		return ErrProxyDisabled
+	}
+	changed := changedProxies(state.Published, state.Desired)
+	for _, record := range changed {
+		if err := s.proxy.EnsureProxy(ctx, record.Route, *record.Proxy); err != nil {
+			return errors.Join(err, s.saveFailure(ctx, state, "Could not provision the CDN route; retrying"))
+		}
+	}
+	targets, err := s.targets(ctx, state.Desired)
+	if err != nil {
+		return errors.Join(err, s.saveFailure(ctx, state, "Could not check edge readiness; retrying"))
+	}
+	if err := requireReadyTargets(state.Published, state.Desired, targets); err != nil {
+		if err := s.saveFailure(ctx, state, "Waiting for a publicly reachable edge with the CDN route and its certificate"); err != nil {
+			return err
+		}
+		return s.reconcilePublished(ctx, state, changed)
+	}
+	return s.beginVerifiedPublication(ctx, state, state.Desired, targets)
 }
 
 func (s *Service) confirmSerial(ctx context.Context, expected uint32) error {
@@ -402,40 +530,44 @@ func (s *Service) Reconcile(ctx context.Context) error {
 		if state.Pending != nil {
 			return s.publishPending(ctx, state)
 		}
-		targets, err := s.targets(ctx, state.Published)
-		if err != nil {
-			return err
+		if state.RestoreRoutes && s.proxy != nil {
+			for _, record := range changedProxies(Revision{}, state.Published) {
+				if err := s.proxy.EnsureProxy(ctx, record.Route, *record.Proxy); err != nil {
+					return err
+				}
+			}
+			state.RestoreRoutes = false
+			if err := s.save(ctx, state); err != nil {
+				return err
+			}
 		}
-		if state.ChallengeDirty || state.Serial == 0 || (targets == nil) != (state.PublishedTargets == nil) || !maps.EqualFunc(targets, state.PublishedTargets, slices.Equal[[]string]) {
-			state.PublishedTargets = targets
-			return s.syncChallenges(ctx, state)
+		if state.Preparing {
+			return s.preparePublication(ctx, state)
 		}
-		return nil
+		return s.reconcilePublished(ctx, state, nil)
 	})
 }
 
-func (s *Service) Run(ctx context.Context, interval time.Duration, onError func(error)) {
-	backoff := interval
-	for ctx.Err() == nil {
-		attempt, cancel := context.WithTimeout(ctx, 15*time.Second)
-		err := s.Reconcile(attempt)
-		cancel()
-		delay := interval
-		if err != nil && ctx.Err() == nil {
-			onError(err)
-			delay = backoff + rand.N(backoff/4)
-			backoff = min(backoff*2, time.Minute)
-		} else {
-			backoff = interval
-		}
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
+func (s *Service) reconcilePublished(ctx context.Context, state *State, changing []domain.RecordSet) error {
+	targets, err := s.targets(ctx, state.Published)
+	if err != nil {
+		return err
+	}
+	for _, record := range changing {
+		// During a configuration change the last published Edge addresses still
+		// serve the hostname while the fleet reports the new route version.
+		if len(targets[record.Route]) == 0 && len(state.PublishedTargets[record.Route]) > 0 {
+			if targets == nil {
+				targets = make(map[string][]string)
+			}
+			targets[record.Route] = state.PublishedTargets[record.Route]
 		}
 	}
+	if state.ChallengeDirty || state.Serial == 0 || (targets == nil) != (state.PublishedTargets == nil) || !maps.EqualFunc(targets, state.PublishedTargets, slices.Equal[[]string]) {
+		state.PublishedTargets = targets
+		return s.syncChallenges(ctx, state)
+	}
+	return nil
 }
 
 func (s *Service) change(ctx context.Context, operation func(*State) error) error {
@@ -444,6 +576,9 @@ func (s *Service) change(ctx context.Context, operation func(*State) error) erro
 		return ctx.Err()
 	case s.gate <- struct{}{}:
 		defer func() { <-s.gate }()
+	}
+	if s.deleting.Load() {
+		return ErrZoneDeleting
 	}
 	state, err := s.load(ctx)
 	if err != nil {
@@ -476,6 +611,10 @@ func (s *Service) change(ctx context.Context, operation func(*State) error) erro
 func (s *Service) load(ctx context.Context) (State, error) {
 	state, err := s.store.Load(ctx, s.zone.Name)
 	if errors.Is(err, ErrMissing) {
+		if s.zone.Name != "cdn.test." {
+			empty := Revision{Number: 1}
+			return State{Desired: empty, Published: empty}, nil
+		}
 		return State{Desired: Revision{Number: 1, Records: s.zone.Fixture()}, Published: Revision{Records: s.zone.Fixture()}}, nil
 	}
 	return state, err

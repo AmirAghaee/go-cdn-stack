@@ -25,7 +25,7 @@ func TestFleetEncryptionKeyFromEnvironment(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("CERTIFICATE_ENCRYPTION_KEY", tc.encoded)
-			_, err := configureFleet(t.Context(), config.Load(), nil, &application.Service{}, nil, nil)
+			_, err := configureFleet(t.Context(), config.Load(), nil, &application.Catalog{}, nil, nil)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("expected startup error containing %q, got %v", tc.want, err)
 			}

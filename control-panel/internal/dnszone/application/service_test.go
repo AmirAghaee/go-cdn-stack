@@ -15,27 +15,37 @@ import (
 
 type testStore struct {
 	mu   sync.Mutex
-	data []byte
+	data map[string][]byte
 }
 
-func (s *testStore) Load(context.Context, string) (State, error) {
+func (s *testStore) Load(_ context.Context, zone string) (State, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var result State
-	if s.data == nil {
+	if s.data[zone] == nil {
 		return result, ErrMissing
 	}
-	err := json.Unmarshal(s.data, &result)
+	err := json.Unmarshal(s.data[zone], &result)
 	return result, err
 }
 
-func (s *testStore) Save(_ context.Context, _ string, value State) error {
+func (s *testStore) Save(_ context.Context, zone string, value State) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	value.Generation++
 	data, err := json.Marshal(value)
-	s.data = data
+	if s.data == nil {
+		s.data = make(map[string][]byte)
+	}
+	s.data[zone] = data
 	return err
+}
+
+func (s *testStore) Purge(_ context.Context, zone string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.data, zone)
+	return nil
 }
 
 type testPublisher struct {
@@ -173,7 +183,7 @@ func TestUnreadyRouteDoesNotReplaceServedZone(t *testing.T) {
 func TestDNSOnlyPublicationWithoutCertificateFleet(t *testing.T) {
 	ctx := t.Context()
 	service, publisher := fixture(t, false)
-	service.SetEdgeTargets(nil)
+	service.edge = nil
 	if err := service.Publish(ctx, 1); err != nil {
 		t.Fatalf("publish DNS-only fixture: %v", err)
 	}
@@ -208,8 +218,8 @@ func TestRetirementWaitsForPriorLongerTTL(t *testing.T) {
 	}{{60 * time.Second, true}, {120 * time.Second, false}} {
 		start := now
 		now = now.Add(check.offset)
-		if err := s.WithCDNProtection(ctx, func(blocked func(string) bool) error {
-			if blocked("app.cdn.test") != check.blocked {
+		if err := s.withRouteProtection(ctx, "app.cdn.test", func(blocked, _ bool) error {
+			if blocked != check.blocked {
 				t.Fatalf("unexpected retirement result after %s", check.offset)
 			}
 			return nil
@@ -236,7 +246,7 @@ func TestReconcileUpdatesPublishedEdgePoolWithoutChangingRevision(t *testing.T) 
 	ctx := t.Context()
 	service, publisher := fixture(t, true)
 	pool := &poolTargets{addresses: []string{"192.0.2.1", "192.0.2.2"}}
-	service.SetEdgeTargets(pool)
+	service.edge = pool
 	const host = "app.cdn.test"
 	if err := service.Edit(ctx, 1, []domain.RecordSet{{Owner: "app", Type: "A", TTL: 60, Route: host}}); err != nil {
 		t.Fatal(err)

@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"errors"
+	"log"
 	"net/http"
 
 	"github.com/AmirAghaee/go-cdn-stack/control-panel/internal/cdn"
@@ -38,11 +39,7 @@ func (h *Handler) create(c *gin.Context) {
 	}
 
 	if err := h.service.Create(c.Request.Context(), body.Origin, body.Domain, body.IsActive, body.CacheTTL); err != nil {
-		if errors.Is(err, cdn.ErrExists) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		routeError(c, err)
 		return
 	}
 
@@ -66,7 +63,7 @@ func (h *Handler) list(c *gin.Context) {
 func (h *Handler) get(c *gin.Context) {
 	item, err := h.service.Get(c.Request.Context(), c.Param("id"))
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
+		routeError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, newCDNResponse(item))
@@ -75,17 +72,13 @@ func (h *Handler) get(c *gin.Context) {
 func (h *Handler) update(c *gin.Context) {
 	var body cdnRequest
 	if err := c.ShouldBindJSON(&body); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid inputs"})
 		return
 	}
 
 	err := h.service.Update(c.Request.Context(), c.Param("id"), body.Origin, body.Domain, body.IsActive, body.CacheTTL)
 	if err != nil {
-		if errors.Is(err, cdn.ErrDNSProtected) {
-			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		routeError(c, err)
 		return
 	}
 	c.Status(http.StatusNoContent)
@@ -93,14 +86,24 @@ func (h *Handler) update(c *gin.Context) {
 
 func (h *Handler) delete(c *gin.Context) {
 	if err := h.service.Delete(c.Request.Context(), c.Param("id")); err != nil {
-		if errors.Is(err, cdn.ErrDNSProtected) {
-			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
-			return
-		}
-		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		routeError(c, err)
 		return
 	}
 	c.Status(http.StatusNoContent)
+}
+
+func routeError(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, cdn.ErrInvalid):
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	case errors.Is(err, cdn.ErrNotFound):
+		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
+	case errors.Is(err, cdn.ErrExists), errors.Is(err, cdn.ErrDNSProtected), errors.Is(err, cdn.ErrDNSManaged):
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+	default:
+		log.Printf("operation=cdn_route error=%q", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "CDN route operation failed"})
+	}
 }
 
 func (h *Handler) refresh(c *gin.Context) {
