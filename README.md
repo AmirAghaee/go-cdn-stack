@@ -1,232 +1,95 @@
-# GO CDN STACK
+# Go CDN Stack
 
-This project implements a **Content Delivery Network (CDN)** system with the following stack:
+A CDN with a Go management API, a Go edge proxy, and a React administration dashboard.
 
-- **Gin** (HTTP framework)
-- **React + Tailwind CSS** (administration dashboard)
-- **MongoDB** (Control Panel persistence)
-- **NATS** (messaging bus for events & health checks)
-- **Prometheus** (edge metrics collection and storage)
-- **Monorepo** structure with multiple services
+| Component | Role |
+| --- | --- |
+| [Control panel](control-panel/) | Stores CDN configuration in MongoDB, manages users, and receives edge health over NATS. Integrates with PowerDNS for authoritative DNS and optionally manages TLS certificates. |
+| [Edge](edge/) | Serves requests from a local configuration snapshot and disk cache. Fetches cache misses directly from the configured origin. |
+| [Dashboard](dashboard/) | Manages CDN routes, DNS zones, certificates, and users, and displays edge health. |
+| [Sample origin](origin-sample/) | Serves fixture images, JSON, and video for local testing. |
 
-## 📂 Repository Structure
+The edge refreshes its snapshot at startup, every 60 seconds by default, and after NATS notifications. It keeps serving from the last valid snapshot if refreshes fail. Client requests use the in-memory snapshot.
 
-```
-.
-├── dashboard           # React administration dashboard
-├── control-panel       # Management API + MongoDB persistence + NATS subscriber
-├── edge                # Edge CDN service (serves cached content, proxies requests)
-└── origin-sample       # Sample origin server (static files for testing)
-```
+## Run locally
 
-### Service Breakdown
-
-#### **Dashboard**
-- Modern administration interface for user lifecycle and credentials, CDN configurations, and edge-node health
-- Uses a same-origin reverse proxy to access the control-panel API
-- Available at `http://localhost:3000` when running with Docker Compose
-
-#### **Control Panel**
-- REST API to manage users, CDNs, and snapshots
-- Persists data in MongoDB
-- Publishes configuration-change notifications and subscribes to edge health via NATS
-
-#### **Edge**
-- Receives client requests
-- Caches static content (images, CSS, JS, fonts, video, audio)
-- Proxies cache misses and non-cacheable requests directly to origin servers
-- Stores cache on disk
-- Loads a last-known-good configuration snapshot from disk at startup
-- Synchronizes configuration at startup, periodically, and after NATS events
-- Publishes health status directly through NATS
-
-#### **Origin Sample**
-- Simple static file server (images, JSON, video) for testing CDN flows
-
----
-
-## 🚀 How to Run
-
-### Docker Compose
-
-The complete local stack runs without a `.env` file:
+From the repository root, start the stack with Docker Compose and create the first dashboard user. The user command prompts for a password.
 
 ```bash
 docker compose up -d --build --wait
-```
-
-Open the dashboard at [http://localhost:3000](http://localhost:3000). The
-dashboard proxies API requests to the control-panel container, so no separate
-browser-side API configuration is required. Create the first dashboard account
-with the interactive command:
-
-```bash
 docker compose exec control-panel ./app create-user --email admin@example.test
 ```
 
-The edge serves HTTP on port 8080 by default. PowerDNS initializes `cdn.test`
-and serves authoritative DNS on loopback port 1053. MongoDB, NATS, and the
-PowerDNS management API are reachable from their Compose networks.
+Sign in to the dashboard with that account. The dashboard proxies API requests through `/control-api`.
 
-Prometheus is available at [http://localhost:9090](http://localhost:9090). It
-scrapes the edge metrics endpoint every 15 seconds and retains data for 30 days
-in the persistent `prometheus_data` Docker volume.
+| Service | Default host address |
+| --- | --- |
+| Dashboard | [http://localhost:3000](http://localhost:3000) |
+| Control-panel API | `http://127.0.0.1:9001` |
+| Edge traffic | `http://127.0.0.1:8080` |
+| Edge health and metrics | `http://127.0.0.1:8090` |
+| PowerDNS authoritative DNS | `127.0.0.1:1053` (UDP and TCP) |
+| Prometheus | [http://localhost:9090](http://localhost:9090) |
+| Grafana | [http://localhost:3001](http://localhost:3001) |
 
-Prometheus discovers edge nodes from `prometheus/targets/edge.json`. Add a target
-with its display name to that file and Prometheus will load it within 30 seconds
-without a restart:
+Compose binds these ports to loopback. MongoDB, NATS, and the PowerDNS management API are reachable on the Compose networks. The default credentials are for local development. Copy [`.env.example`](.env.example) to `.env` to override ports and settings.
 
-```json
-{
-  "targets": ["edge-02:8090"],
-  "labels": { "edge_node": "edge-02" }
-}
+### Try a CDN route
+
+Start the sample origin without starting the ACME test server.
+
+```bash
+docker compose --profile lab up -d --build origin
 ```
 
-Keep each target reachable from the Prometheus container. The Grafana dashboard
-builds its **Edge Node** filter automatically from these labels.
+In **CDN Management → Add CDN**, create an active route for `app.cdn.test` with origin `http://origin:8081` and a cache TTL of 60 seconds. Send two requests within that TTL.
 
-Grafana is available at [http://localhost:3001](http://localhost:3001). Sign in
-as `admin` using `GRAFANA_ADMIN_PASSWORD` (`admin` by default for local
-development). The provisioned **CDN Edge Overview** dashboard visualizes traffic,
-latency, cache efficiency, throughput, origin performance, storage, and errors.
+```bash
+curl --noproxy '*' -fsS -D - -o /dev/null --resolve app.cdn.test:8080:127.0.0.1 \
+  http://app.cdn.test:8080/image.jpg
+curl --noproxy '*' -fsS -D - -o /dev/null --resolve app.cdn.test:8080:127.0.0.1 \
+  http://app.cdn.test:8080/image.jpg
+```
 
-Docker Compose uses development-only credentials by default. For a shared or
-production deployment, set strong, different `JWT_SECRET` and `EDGE_SERVICE_TOKEN`
-values in the environment, or copy the root `.env.example` to `.env` and replace
-both values before starting the stack.
+On an empty cache, the first request fetches the image from the origin. A cache hit includes the `Age` response header. The example uses Compose's default HTTP mode and resolves the hostname locally with curl.
 
-### Local authoritative DNS
+## Edge operation
 
-The default stack includes PowerDNS and its test zone. After running
-`docker compose up -d --build --wait`, query it directly:
+- `/livez` checks the edge process. `/readyz` succeeds once the edge has loaded a valid snapshot, including an empty one. `/metrics` exposes Prometheus metrics. All three are on the internal listener.
+- The edge caches eligible `200 OK` responses to GET requests for images, fonts, CSS, JavaScript, video, and audio. The cache key includes the normalized hostname, full request URI, and `Accept-Encoding`. The route TTL caps freshness, and a TTL of zero disables cache fills. Requests with authorization, cookies, range headers, or conditional headers bypass the cache. Responses with `Set-Cookie` or unsupported `Vary` headers are ineligible.
+- To purge a domain on the local Compose edge, run `docker compose exec edge ./app purge-cache --domain app.cdn.test`. The purge affects that node's committed entries. An in-flight fill can still write an entry after the purge.
+- Prometheus scrapes every 15 seconds and retains data for 30 days. Add reachable edge listeners to [`prometheus/targets/edge.json`](prometheus/targets/edge.json). Its `edge_node` labels populate the filter in Grafana's **CDN Edge Overview** dashboard. The local Grafana login is `admin` with the password set by `GRAFANA_ADMIN_PASSWORD` (default `admin`).
+
+## DNS and managed HTTPS
+
+Compose initializes the `cdn.test` zone. Query PowerDNS directly to see its authoritative answers.
 
 ```bash
 dig @127.0.0.1 -p 1053 cdn.test SOA +norecurse
-dig @127.0.0.1 -p 1053 sample.cdn.test A +tcp +norecurse
+dig @127.0.0.1 -p 1053 sample.cdn.test A +norecurse
 ```
 
-In the dashboard at `http://127.0.0.1:3000`, open **Domains**. The existing
-`cdn.test` zone is listed with its current records. **Add domain** creates
-another authoritative PowerDNS zone. Each domain has its own records, draft,
-published revision, and previous revision for rollback. PowerDNS serves the
-published records from its SQLite volume and exposes its management API on the
-private Compose network.
+- In **Domains**, add zones, edit draft records, publish revisions, or roll back. DNS-only records support `A`, `AAAA`, `CNAME`, `TXT`, and `MX`. For public zones, configure `DNS_MANAGED_NAMESERVERS` before adding the zone and verify authoritative answers before delegating it at the registrar.
+- With certificate management enabled, enabling proxy on an `A` record prepares a CDN route and requests a certificate. Remove a matching `AAAA` record before proxying the hostname. The control panel publishes ready edge IPv4 addresses after verifying the route and certificate over HTTPS on port 443. If no edge is ready for an already-published hostname, the panel withdraws its proxied `A` answer until an edge recovers.
+- To retire a proxied route, publish its DNS removal or replacement first. The control panel blocks retirement while DNS still references the route or the previous records' TTLs are still in effect.
 
-Set `DNS_MANAGED_NAMESERVERS` to a comma-separated list of authoritative
-nameserver hostnames before creating public zones, for example
-`ns1.dns-provider.net,ns2.dns-provider.net`. These hostnames must be outside
-the zones you add and must resolve publicly to infrastructure serving those
-zones. The local default is `ns1.cdn.test`. For an existing domain, recreate
-its records and check the new authoritative answers before changing
-nameservers at the registrar. Public certificate issuance needs delegation
-to these nameservers. Keep a single control-panel instance handling DNS writes
-and reconciliation.
+Set `CERTIFICATE_MANAGEMENT_ENABLED=true` on the control panel and each participating edge. This switches the edge traffic listener to HTTPS. The control panel requires distinct `JWT_SECRET` and `EDGE_SERVICE_TOKEN` values of at least 32 characters and a stable `CERTIFICATE_ENCRYPTION_KEY` that decodes to 32 bytes from Base64. Generate each value independently with `openssl rand -base64 32`. Set the same `EDGE_SERVICE_TOKEN` on the control panel and edges for snapshot reads and initial enrollment. Give each edge a separate persistent `CERTIFICATE_CACHE_DIR` for its identity and certificates.
 
-On an `A` record, select **Enable proxy**, enter the origin URL and cache TTL,
-and choose **Save and enable proxy**. Cache TTL zero disables caching. When
-there are other drafts, save the record and select **Publish revision** to
-publish them together. The panel prepares the CDN route and requests a
-certificate, retaining the served revision until an Edge is ready. Turning off
-Proxy restores the DNS-only addresses after publication. The existing CDN route
-can be retired in **CDN Management** after the previous DNS TTL has elapsed. DNS-only
-records support `A`, `AAAA`, `CNAME`, `TXT`, and `MX`. Remove a matching
-`AAAA` record before proxying an `A` record so IPv6 traffic cannot bypass
-the Edge.
+For public DNS proxying, set each edge's client-facing IPv4 address in `EDGE_PUBLIC_IP` and make port 443 reachable from the control panel. For public issuance, delegate the zone to its authoritative nameservers so the ACME provider can resolve its DNS-01 records. Keep certificate delivery endpoints on a private network and use HTTPS for `CONTROL_PANEL_URL` between hosts to protect enrollment credentials and private keys.
 
-Open a domain and choose **Delete domain** to remove its PowerDNS zone and DNS
-revisions. Confirming deletion starts it immediately, even when the registrar
-still delegates to this server. The panel retries interrupted deletions.
-Standalone CDN configurations can be removed separately in **CDN Management**.
+### Test HTTPS locally with Pebble
 
-To retire a route, publish its DNS removal or replacement first. The control
-panel blocks route retirement while a published or pending proxied record
-references it and until the previously served TTLs have elapsed.
-
-### Managed certificate setup
-
-To retain an existing pre-provisioned primary zone, keep its `DNS_ZONE_NAME`,
-`DNS_ZONE_NAMESERVER`, `DNS_ZONE_NAMESERVER_ADDRESS`, and `DNS_ZONE_HOSTMASTER`
-configuration. If provisioning this primary zone manually, create it as Native
-with `SOA-EDIT-API INCREASE`, a 60-second apex SOA and NS, and IPv4 nameserver
-glue. The default SOA timers are 3600, 600, 86400, and 60 seconds. Initialize the
-integration with those infrastructure records only. Manage further records
-through the dashboard.
-
-Set `CERTIFICATE_MANAGEMENT_ENABLED=true` on the control panel and all edges
-that should serve managed certificates. Set `EDGE_SERVICE_TOKEN` to the same
-random secret of at least 32 characters on those services. It authorizes
-snapshot reads and initial edge registration. Registered edges use their own
-persistent credentials for certificate delivery, including after the shared
-token is rotated. Generate the encryption key once
-with `openssl rand -base64 32` and set `CERTIFICATE_ENCRYPTION_KEY` to that
-Base64 value in the control-panel environment. Keep the key stable across
-restarts so the panel can decrypt stored certificate bundles. When moving a key
-from an existing file, copy its Base64 value into the new variable. The control
-panel stores the encrypted ACME account key and the pending DNS cleanup record
-in MongoDB. Run one issuance worker per certificate database. When upgrading
-from local ACME files, the panel creates its ACME account in MongoDB on first
-use. Check any old `challenge.json` for a TXT entry left by an interrupted order.
-
-Edges use `CONTROL_PANEL_URL` for snapshots, registration, and certificate
-delivery through the control panel's main `APP_URL` listener. For example, in
-Compose this is `http://control-panel:9001`. The development Compose file
-publishes port 9001 to host loopback. For edges on other hosts, expose the
-listener on the trusted internal network and keep `/edge/v1/certificates` off
-public reverse proxies. HTTP carries enrollment credentials and certificate
-private keys in plaintext.
-
-Point `CERTIFICATE_CACHE_DIR` at a separate persistent volume for each edge. On
-first startup the edge creates and persists its ID and credential there,
-registers over the control-panel API, and appears in the domain's **Certificates**
-section. Set
-`CERTIFICATE_EDGE_ID` only if you need to supply a stable ID. Use
-`CERTIFICATE_ISSUING_CA_FILE` for a test issuing CA.
-
-Proxy activation requests the certificate. For a manually configured route,
-request a certificate from the domain's **Certificates** section.
-All registered edges receive managed certificates, including previously issued
-certificates and certificates issued with older group assignments. Existing
-edges keep their identity when their persistent volume is retained. Edges report
-the installed certificate version and active route over the private delivery API.
-Set `EDGE_PUBLIC_IP` on each edge to its client-facing IPv4 address. The edge
-reports it on enrollment and refreshes it with the same identity. Optional
-`EDGE_REGION` labels the deployment in the dashboard. A blank IP keeps the edge
-out of DNS answers. The control panel checks fresh route and certificate reports
-and verifies HTTPS on that IP at port 443 using the hostname as SNI. It must
-have network access to those public endpoints.
-
-A new proxied hostname needs at least one ready edge. For published hostnames,
-the panel reconciles the A record set with the ready addresses, independently
-of admin DNS revisions. If every edge is unavailable, the A record is withdrawn
-until one recovers. Recursive resolvers can retain old answers until their TTL
-expires. The answer includes all ready IPv4 addresses for DNS load distribution.
-The authenticated `/internal/v1/hostname-ready?hostname=...` endpoint is available
-to ingress operators. Node health continues over NATS.
-
-Renewal starts 10 days before expiry. The dashboard warns if renewal or deployment
-is still pending 5 days before expiration. NATS subject
-`edge.certificates.changed.v1.<edge-id>` carries the hostname and opaque version.
-Edges reconcile over the control-panel API after notifications and periodically.
-
-### Local ACME testing with Pebble
-
-The `lab` profile adds Pebble and the sample origin to the default stack.
-Generate Pebble's transport certificate and CA under `pebble/.tls`, then
-start the lab and fetch the issuing root for the edge:
+Generate Pebble's transport certificate, start its lab service, and fetch the CA used to sign domain certificates.
 
 ```bash
 sh pebble/create-pebble-tls.sh
-docker compose --profile lab up -d --build --wait
+docker compose --profile lab up -d --wait pebble
 curl --noproxy '*' --cacert pebble/.tls/trust/transport-ca.pem \
   --resolve pebble:15000:127.0.0.1 -fsS https://pebble:15000/roots/0 \
   -o pebble/.tls/trust/issuing-ca.pem
 ```
 
-Set the following environment values before recreating `control-panel` and
-`edge`. Generate the two credentials once with `openssl rand -base64 32` and
-the database encryption key with the same command. Keep those values stable
-between restarts.
+Set the three secrets described above and add these values to the root `.env`.
 
 ```dotenv
 CERTIFICATE_MANAGEMENT_ENABLED=true
@@ -236,135 +99,30 @@ CERTIFICATE_ACME_ROOT_URL=https://pebble:15000/roots/0
 CERTIFICATE_ISSUING_CA_FILE=/run/pebble-trust/issuing-ca.pem
 ```
 
-With those values and the three secrets set in the environment or root `.env`,
-run `docker compose --profile lab up -d --wait`. Create a route such as
-`app.cdn.test` with origin `http://origin:8081` and request its certificate
-from the DNS page. Use `curl --resolve app.cdn.test:8080:127.0.0.1 --cacert
-pebble/.tls/trust/issuing-ca.pem https://app.cdn.test:8080/image.jpg`
-to try the issued certificate locally. For DNS-published proxy records, the
-edge must also have a public IP reachable from the control panel on port 443.
-If Pebble is restarted, fetch its issuing root again before testing new
-certificates.
-
-### 1. Clone the repo
+Run `docker compose --profile lab up -d --build --wait`. Create the first dashboard user and the sample route if needed. Open **Domains → cdn.test → Certificates** and request a certificate for `app.cdn.test`. Once the edge installs it, test with curl.
 
 ```bash
-git clone https://github.com/AmirAghaee/go-cdn-stack.git
-cd go-cdn-stack
+curl --noproxy '*' --resolve app.cdn.test:8080:127.0.0.1 \
+  --cacert pebble/.tls/trust/issuing-ca.pem -fsS -o /dev/null \
+  https://app.cdn.test:8080/image.jpg
 ```
 
-### 2. Run Control Panel
+Fetch Pebble's issuing CA again after restarting it.
 
-Make sure MongoDB and NATS are running. A `.env` file is optional; the service
-uses the values documented in `control-panel/.env.example` as its defaults.
+## API and development
+
+`POST /login` issues an administrator JWT. Administration routes under `/api` require that JWT, including `POST /api/register`. Use `create-user` to bootstrap the first account. The edge reads configuration from `GET /edge/v1/snapshot` using its separate service token.
+
+For Go development, the control-panel and edge modules require Go 1.27.1 or later. Run the services from their module directories with `go run ./cmd/control-panel` and `go run ./cmd/edge`. Run the sample origin from `origin-sample/` with `go run .`. A host-run control panel needs reachable MongoDB and NATS instances. See the [control-panel settings](control-panel/.env.example) and [edge settings](edge/.env.example) for connection details and defaults.
+
+For dashboard development, run `npm ci` and `npm run dev` in `dashboard/`. Vite serves on port 3000 by default and proxies `/control-api` to `http://127.0.0.1:9001`.
+
+Run the repository checks from the root.
 
 ```bash
-cd control-panel
-go run ./cmd/control-panel
+(cd control-panel && go test ./... && go vet ./...)
+(cd edge && go test ./... && go vet ./...)
+docker compose config --quiet
+docker compose --profile lab config --quiet
+git diff --check
 ```
-
-Create the first user from an interactive terminal before using the protected
-registration API:
-
-```bash
-go run ./cmd/control-panel create-user --email admin@example.com
-```
-
-For automation, provide the password over standard input instead of a command
-argument:
-
-```bash
-printf '%s\n' "$CONTROL_PANEL_USER_PASSWORD" | \
-  go run ./cmd/control-panel create-user --email admin@example.com --password-stdin
-```
-
-When the Compose stack is running, the same command is available in the
-control-panel container:
-
-```bash
-docker compose exec -it control-panel ./app create-user --email admin@example.com
-```
-
-After the initial user is created, `POST /api/register` requires a bearer token from
-`POST /login`.
-
-### Dashboard development
-
-Run the control panel and its dependencies, then start the Vite development
-server in a separate terminal:
-
-```bash
-cd dashboard
-npm ci
-npm run dev
-```
-
-The development server listens on `http://localhost:3000` and proxies
-`/control-api` to the control panel at `http://127.0.0.1:9001`.
-
-### 3. Run Edge Service
-
-A `.env` file is optional; the service uses the values documented in
-`edge/.env.example` as its defaults.
-
-```bash
-cd edge
-go run ./cmd/edge
-```
-
-The internal listener (port `8090` by default) exposes `/livez` for process
-liveness, `/readyz` for configuration-snapshot readiness, and `/metrics`.
-Readiness becomes successful after a complete local or control-panel snapshot is
-loaded, including a valid empty snapshot, and remains successful while serving a
-last-known-good snapshot during transient synchronization failures.
-
-Purge every committed cache entry for one domain from the local edge cache with:
-
-```bash
-go run ./cmd/edge purge-cache --domain cdn.example.com
-```
-
-For the Compose edge container, run:
-
-```bash
-docker compose exec edge ./app purge-cache --domain cdn.example.com
-```
-
-The command affects only that edge node's `CACHE_DIR`. It is safe to run while
-the edge is serving, but the purge is best effort: already-open responses can
-finish and an in-flight cache fill can publish a new entry after the scan.
-
-### 4. Run Origin Sample
-
-```bash
-cd origin-sample
-go run main.go
-```
-
----
-
-## ⚡ Development Notes
-
-- Cache rules: Only `image/*`, `font/*`, `text/css`, `text/javascript`, `application/javascript`, `video/*`, and `audio/*` responses are cached.
-- Non-GET requests are proxied directly to origin.
-- Each cached item has metadata stored alongside the cached file (headers + expiry time).
-- Edges sync CDNs from Control Panel at startup, periodically, and after NATS events.
-- Edge health messages are published directly to NATS and consumed by Control Panel.
-
----
-
-## 🛠️ Tech Stack
-
-- **Languages:** Go 1.25+, TypeScript
-- **Frameworks:** Gin, React, Tailwind CSS, NATS, MongoDB driver
-- **Persistence:** MongoDB (control panel), disk-based cache and configuration snapshot (edge)
-
----
-
-## 📌 TODO
-
-- [ ] Expand unit and integration test coverage
-- [ ] Implement cache invalidation via NATS
-- [ ] Add rate limiting and logging middleware
-
----
