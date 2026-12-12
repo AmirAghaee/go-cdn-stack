@@ -36,7 +36,7 @@ export interface NodeHealth {
   timestamp: string
   version: string
 }
-export type DNSRecordType = 'A' | 'AAAA' | 'CNAME' | 'TXT'
+export type DNSRecordType = 'A' | 'AAAA' | 'CNAME' | 'TXT' | 'MX'
 
 export interface DNSRecordSet {
   owner: string
@@ -44,13 +44,24 @@ export interface DNSRecordSet {
   ttl: number
   values: string[] | null
   route?: string
+  proxy?: { origin: string; cache_ttl: number }
+  proxy_status?: 'draft' | 'preparing' | 'active' | 'unavailable'
 }
+
+export interface DNSDomain {
+  zone: string
+  nameservers: string[]
+  deleting?: boolean
+}
+
+export type DNSPublication = { status: 'pending' | 'preparing' } | undefined
 
 export interface DNSZone {
   zone: string
   desired_revision: number
   served_revision: number
   pending_revision?: number
+  preparing: boolean
   served_serial: number
   can_rollback: boolean
   last_publication_error: string

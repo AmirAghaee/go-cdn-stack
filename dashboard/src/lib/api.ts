@@ -1,4 +1,4 @@
-import type { CDN, CDNInput, CertificateFleet, DNSRecordSet, DNSZone, LoginResponse, MessageResponse, NodeHealth, User } from '../types'
+import type { CDN, CDNInput, CertificateFleet, DNSDomain, DNSPublication, DNSRecordSet, DNSZone, LoginResponse, MessageResponse, NodeHealth, User } from '../types'
 
 const API_BASE = '/control-api'
 
@@ -90,18 +90,25 @@ export const api = {
   deleteCDN: (id: string) => request<void>(`/api/cdns/${id}`, { method: 'DELETE' }),
   refreshSnapshot: () => request<MessageResponse>('/api/snapshot', { method: 'POST' }),
   listNodeHealth: () => request<NodeHealth[]>('/api/health/nodes'),
-  getDNSZone: () => request<DNSZone>('/api/dns/zone'),
+  listDNSDomains: () => request<DNSDomain[]>('/api/dns/zones'),
+  createDNSDomain: (name: string) => request<DNSDomain>('/api/dns/zones', {
+    method: 'POST', body: JSON.stringify({ name }),
+  }),
+  deleteDNSDomain: (zone: string) => request<{ status: 'deleting' } | undefined>(`/api/dns/zones/${encodeURIComponent(zone)}`, {
+    method: 'DELETE',
+  }),
+  getDNSZone: (zone: string) => request<DNSZone>(`/api/dns/zones/${encodeURIComponent(zone)}`),
   getCertificates: () => request<CertificateFleet>('/api/certificates'),
   requestCertificate: (hostname: string) => request<void>('/api/certificates', {
     method: 'POST', body: JSON.stringify({ hostname }),
   }),
-  editDNSZone: (revision: number, records: DNSRecordSet[]) => request<void>('/api/dns/zone', {
-    method: 'PUT', body: JSON.stringify({ revision, records }),
+  editDNSZone: (zone: string, revision: number, records: DNSRecordSet[], publish: boolean) => request<DNSPublication>(`/api/dns/zones/${encodeURIComponent(zone)}`, {
+    method: 'PUT', body: JSON.stringify({ revision, records, publish }),
   }),
-  publishDNSZone: (revision: number) => request<{ status: 'pending' } | undefined>('/api/dns/zone/publish', {
+  publishDNSZone: (zone: string, revision: number) => request<DNSPublication>(`/api/dns/zones/${encodeURIComponent(zone)}/publish`, {
     method: 'POST', body: JSON.stringify({ revision }),
   }),
-  rollbackDNSZone: (revision: number) => request<{ status: 'pending' } | undefined>('/api/dns/zone/rollback', {
+  rollbackDNSZone: (zone: string, revision: number) => request<DNSPublication>(`/api/dns/zones/${encodeURIComponent(zone)}/rollback`, {
     method: 'POST', body: JSON.stringify({ revision }),
   }),
 }

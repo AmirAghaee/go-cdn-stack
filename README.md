@@ -106,20 +106,48 @@ dig @127.0.0.1 -p 1053 cdn.test SOA +norecurse
 dig @127.0.0.1 -p 1053 sample.cdn.test A +tcp +norecurse
 ```
 
-In the dashboard at `http://127.0.0.1:3000`, open **DNS** to edit and publish
-DNS-only records. The dashboard shows the desired revision, verified served
-revision and SOA serial, and any publication error. PowerDNS serves the
+In the dashboard at `http://127.0.0.1:3000`, open **Domains**. The existing
+`cdn.test` zone is listed with its current records. **Add domain** creates
+another authoritative PowerDNS zone. Each domain has its own records, draft,
+published revision, and previous revision for rollback. PowerDNS serves the
 published records from its SQLite volume and exposes its management API on the
-private Compose network. Proxied records require the certificate fleet below.
+private Compose network.
+
+Set `DNS_MANAGED_NAMESERVERS` to a comma-separated list of authoritative
+nameserver hostnames before creating public zones, for example
+`ns1.dns-provider.net,ns2.dns-provider.net`. These hostnames must be outside
+the zones you add and must resolve publicly to infrastructure serving those
+zones. The local default is `ns1.cdn.test`. For an existing domain, recreate
+its records and check the new authoritative answers before changing
+nameservers at the registrar. Public certificate issuance needs delegation
+to these nameservers. Keep a single control-panel instance handling DNS writes
+and reconciliation.
+
+On an `A` record, select **Enable proxy**, enter the origin URL and cache TTL,
+and choose **Save and enable proxy**. Cache TTL zero disables caching. When
+there are other drafts, save the record and select **Publish revision** to
+publish them together. The panel prepares the CDN route and requests a
+certificate, retaining the served revision until an Edge is ready. Turning off
+Proxy restores the DNS-only addresses after publication. The existing CDN route
+can be retired in **CDN Management** after the previous DNS TTL has elapsed. DNS-only
+records support `A`, `AAAA`, `CNAME`, `TXT`, and `MX`. Remove a matching
+`AAAA` record before proxying an `A` record so IPv6 traffic cannot bypass
+the Edge.
+
+Open a domain and choose **Delete domain** to remove its PowerDNS zone and DNS
+revisions. Confirming deletion starts it immediately, even when the registrar
+still delegates to this server. The panel retries interrupted deletions.
+Standalone CDN configurations can be removed separately in **CDN Management**.
 
 To retire a route, publish its DNS removal or replacement first. The control
 panel blocks route retirement while a published or pending proxied record
 references it and until the previously served TTLs have elapsed.
 
-### Admin-led certificate issuance
+### Managed certificate setup
 
-Set `DNS_ZONE_NAME`, `DNS_ZONE_NAMESERVER`, `DNS_ZONE_NAMESERVER_ADDRESS`, and
-`DNS_ZONE_HOSTMASTER` for a dedicated PowerDNS zone. Pre-provision it as Native
+To retain an existing pre-provisioned primary zone, keep its `DNS_ZONE_NAME`,
+`DNS_ZONE_NAMESERVER`, `DNS_ZONE_NAMESERVER_ADDRESS`, and `DNS_ZONE_HOSTMASTER`
+configuration. If provisioning this primary zone manually, create it as Native
 with `SOA-EDIT-API INCREASE`, a 60-second apex SOA and NS, and IPv4 nameserver
 glue. The default SOA timers are 3600, 600, 86400, and 60 seconds. Initialize the
 integration with those infrastructure records only. Manage further records
@@ -150,11 +178,13 @@ private keys in plaintext.
 
 Point `CERTIFICATE_CACHE_DIR` at a separate persistent volume for each edge. On
 first startup the edge creates and persists its ID and credential there,
-registers over the control-panel API, and appears in **DNS → Certificates**. Set
+registers over the control-panel API, and appears in the domain's **Certificates**
+section. Set
 `CERTIFICATE_EDGE_ID` only if you need to supply a stable ID. Use
 `CERTIFICATE_ISSUING_CA_FILE` for a test issuing CA.
 
-Create an active CDN route and request a certificate under **DNS → Certificates**.
+Proxy activation requests the certificate. For a manually configured route,
+request a certificate from the domain's **Certificates** section.
 All registered edges receive managed certificates, including previously issued
 certificates and certificates issued with older group assignments. Existing
 edges keep their identity when their persistent volume is retained. Edges report
