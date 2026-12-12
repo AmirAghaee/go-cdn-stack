@@ -16,6 +16,11 @@ import (
 const (
 	statusClientClosedRequest = 499
 	unknownHostMetricLabel    = "unknown"
+
+	reasonNone               = "none"
+	reasonProxyOnly          = "proxy_only"
+	reasonRequestCredentials = "request_credentials"
+	reasonOriginIneligible   = "origin_ineligible"
 )
 
 type CDNStore interface {
@@ -33,11 +38,10 @@ type OriginClient interface {
 
 type Metrics interface {
 	RecordRequest(host, method, status string, duration time.Duration)
-	RecordCacheHit(host string)
-	RecordCacheMiss(host string)
+	RecordCacheResponse(host, outcome, reason string, bytesWritten int64)
+	RecordCacheFill(result string)
 	RecordOriginRequest(host, status string, duration time.Duration)
 	RecordBytesReceived(host string, count int64)
-	RecordBytesSent(host, cacheStatus string, count int64)
 	RecordError(host, kind string)
 }
 
@@ -72,51 +76,45 @@ func (s *Service) Handle(ctx context.Context, request Request) Response {
 			StatusCode:  http.StatusBadGateway,
 			Header:      map[string][]string{"Content-Type": {"text/plain; charset=utf-8"}},
 			Body:        io.NopCloser(strings.NewReader(fmt.Sprintf("Unknown host: %s", request.Host))),
-			CacheStatus: "error",
+			CacheStatus: statusError,
+			Local:       true,
 		}
 		return s.trackResponse(request, unknownHostMetricLabel, response, startedAt)
 	}
-	host = item.Domain()
-	requestPolicy := evaluateRequestCachePolicy(request)
+	response := s.selectResponse(ctx, request, item)
+	return s.trackResponse(request, item.Domain(), response, startedAt)
+}
 
-	if request.Method != http.MethodGet {
-		if requestPolicy.onlyIfCached {
-			return s.cacheOnlyMiss(request, host, startedAt)
+func (s *Service) selectResponse(ctx context.Context, request Request, item cdn.CDN) Response {
+	policy := evaluateRequestCachePolicy(request)
+	if item.CacheTTL() == 0 || request.Method != http.MethodGet || policy.bypass {
+		if policy.onlyIfCached {
+			return cacheOnlyMiss()
 		}
-		response := s.fetch(ctx, request, item, "proxy")
-		return s.trackResponse(request, host, response, startedAt)
-	}
-
-	if requestPolicy.bypass {
-		if requestPolicy.onlyIfCached {
-			return s.cacheOnlyMiss(request, host, startedAt)
+		response := s.fetch(ctx, request, item, StatusBypass)
+		switch {
+		case item.CacheTTL() == 0:
+			response.reason = reasonProxyOnly
+		case policy.credentials:
+			response.reason = reasonRequestCredentials
 		}
-		response := s.fetch(ctx, request, item, "bypass")
-		return s.trackResponse(request, host, response, startedAt)
+		return response
 	}
 
 	key := cacheKey(item, request.URI, request.Header)
-	missRecorded := false
 	for {
 		if cached, found := s.cache.Get(key); found {
 			now := s.now()
 			if now.Before(cached.ExpiresAt) {
-				s.metrics.RecordCacheHit(host)
 				header := cloneHeader(cached.Header)
 				age := currentAge(now, cached.StoredAt, cached.InitialAge)
 				setHeader(header, "Age", strconv.FormatInt(int64(age/time.Second), 10))
-				response := Response{StatusCode: cached.StatusCode, Header: header, Body: cached.Body, CacheStatus: "hit"}
-				return s.trackResponse(request, host, response, startedAt)
+				return Response{StatusCode: cached.StatusCode, Header: header, Body: cached.Body, CacheStatus: StatusHit}
 			}
 			_ = cached.Body.Close()
 		}
-
-		if !missRecorded {
-			s.metrics.RecordCacheMiss(host)
-			missRecorded = true
-		}
-		if requestPolicy.onlyIfCached {
-			return s.cacheOnlyMissResponse(request, host, startedAt)
+		if policy.onlyIfCached {
+			return cacheOnlyMiss()
 		}
 
 		flight, leader := s.flights.join(key)
@@ -125,57 +123,56 @@ func (s *Service) Handle(ctx context.Context, request Request) Response {
 			case <-flight.done:
 				continue
 			case <-ctx.Done():
-				response := Response{
+				return Response{
 					StatusCode:  statusClientClosedRequest,
 					Header:      map[string][]string{"Content-Type": {"text/plain; charset=utf-8"}},
 					Body:        io.NopCloser(strings.NewReader("Client closed request")),
-					CacheStatus: "error",
+					CacheStatus: statusError,
+					Local:       true,
 				}
-				return s.trackResponse(request, host, response, startedAt)
 			}
 		}
 
 		originRequestAt := s.now()
-		response := s.fetch(ctx, request, item, "miss")
+		response := s.fetch(ctx, request, item, StatusMiss)
 		originResponseAt := s.now()
-		if freshness, cacheable := cacheFreshness(originRequestAt, originResponseAt, item.CacheTTL(), response); cacheable &&
-			(s.maxObjectSize <= 0 || responseContentLength(response) <= s.maxObjectSize) {
-			entry := EntryMetadata{
-				StatusCode: response.StatusCode,
-				Header:     cloneHeader(response.Header),
-				ExpiresAt:  freshness.expiresAt,
-				StoredAt:   freshness.storedAt,
-				InitialAge: freshness.initialAge,
-			}
-			pending, err := s.cache.Begin(key, entry)
-			if err != nil {
-				s.metrics.RecordError(host, "cache_write")
+		if !response.Local {
+			freshness, cacheable := cacheFreshness(originRequestAt, originResponseAt, item.CacheTTL(), response)
+			if !cacheable || (s.maxObjectSize > 0 && responseContentLength(response) > s.maxObjectSize) {
+				response.CacheStatus = StatusBypass
+				response.reason = reasonOriginIneligible
 			} else {
-				response.Body = newCacheFillBody(response.Body, pending, s.maxObjectSize, func() {
-					s.metrics.RecordError(host, "cache_write")
-				})
-				response.Body = newFlightBody(response.Body, func() { s.flights.finish(key, flight) })
-				return s.trackResponse(request, host, response, startedAt)
+				entry := EntryMetadata{
+					StatusCode: response.StatusCode,
+					Header:     cloneHeader(response.Header),
+					ExpiresAt:  freshness.expiresAt,
+					StoredAt:   freshness.storedAt,
+					InitialAge: freshness.initialAge,
+				}
+				pending, err := s.cache.Begin(key, entry)
+				response.fillResult = new(string)
+				if err != nil {
+					*response.fillResult = fillWriteError
+				} else {
+					response.Body = newCacheFillBody(response.Body, pending, s.maxObjectSize, response.fillResult)
+					response.Body = newFlightBody(response.Body, func() { s.flights.finish(key, flight) })
+					return response
+				}
 			}
 		}
 		s.flights.finish(key, flight)
-		return s.trackResponse(request, host, response, startedAt)
+		return response
 	}
 }
 
-func (s *Service) cacheOnlyMiss(request Request, host string, startedAt time.Time) Response {
-	s.metrics.RecordCacheMiss(host)
-	return s.cacheOnlyMissResponse(request, host, startedAt)
-}
-
-func (s *Service) cacheOnlyMissResponse(request Request, host string, startedAt time.Time) Response {
-	response := Response{
+func cacheOnlyMiss() Response {
+	return Response{
 		StatusCode:  http.StatusGatewayTimeout,
 		Header:      map[string][]string{"Content-Type": {"text/plain; charset=utf-8"}},
 		Body:        io.NopCloser(strings.NewReader("Cache cannot satisfy only-if-cached request")),
-		CacheStatus: "miss",
+		CacheStatus: StatusMiss,
+		Local:       true,
 	}
-	return s.trackResponse(request, host, response, startedAt)
 }
 
 func responseContentLength(response Response) int64 {
@@ -191,10 +188,23 @@ func responseContentLength(response Response) int64 {
 }
 
 func (s *Service) trackResponse(request Request, host string, response Response, startedAt time.Time) Response {
-	response.Body = newMeteredBody(response.Body, func(count int64, _ error) {
-		s.metrics.RecordRequest(host, request.Method, strconv.Itoa(response.StatusCode), s.now().Sub(startedAt))
-		s.metrics.RecordBytesSent(host, response.CacheStatus, count)
-	})
+	outcome, reason, status, fillResult := response.CacheStatus, response.reason, strconv.Itoa(response.StatusCode), response.fillResult
+	if reason == "" {
+		reason = reasonNone
+	}
+	response.onFinish = func(bytesWritten int64, streamErr error) {
+		s.metrics.RecordRequest(host, request.Method, status, s.now().Sub(startedAt))
+		s.metrics.RecordCacheResponse(host, outcome, reason, bytesWritten)
+		if streamErr != nil {
+			s.metrics.RecordError(host, "response_incomplete")
+		}
+		if fillResult != nil {
+			s.metrics.RecordCacheFill(*fillResult)
+			if *fillResult == fillWriteError {
+				s.metrics.RecordError(host, "cache_write")
+			}
+		}
+	}
 	return response
 }
 
@@ -213,6 +223,7 @@ func (s *Service) fetch(ctx context.Context, request Request, item cdn.CDN, cach
 			Header:      map[string][]string{"Content-Type": {"text/plain; charset=utf-8"}},
 			Body:        io.NopCloser(strings.NewReader("Error forwarding request")),
 			CacheStatus: cacheStatus,
+			Local:       true,
 		}
 	}
 

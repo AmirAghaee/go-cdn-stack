@@ -17,13 +17,33 @@ type Request struct {
 	Scheme       string
 }
 
-// Response carries the selected response stream. The caller must close Body,
-// including when it is not read to EOF.
+const (
+	StatusHit    = "hit"
+	StatusMiss   = "miss"
+	StatusBypass = "bypass"
+	statusError  = "error"
+)
+
+// Response carries the selected response stream. The caller must call Finish
+// once after streaming, including when Body is not read to EOF.
 type Response struct {
 	StatusCode  int
 	Header      map[string][]string
 	Body        io.ReadCloser
 	CacheStatus string
+	Local       bool
+	reason      string
+	fillResult  *string
+	onFinish    func(int64, error)
+}
+
+// Finish closes the stream before reporting the bytes accepted by the HTTP writer.
+func (r Response) Finish(bytesWritten int64, streamErr error) error {
+	closeErr := r.Body.Close()
+	if r.onFinish != nil {
+		r.onFinish(bytesWritten, streamErr)
+	}
+	return closeErr
 }
 
 type Entry struct {

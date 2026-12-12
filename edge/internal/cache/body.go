@@ -41,14 +41,20 @@ type cacheFillBody struct {
 	maxObjectSize int64
 	written       int64
 	active        bool
-	finished      bool
-	onError       func()
+	result        *string
 }
 
-func newCacheFillBody(body io.ReadCloser, pending PendingEntry, maxObjectSize int64, onError func()) io.ReadCloser {
+const (
+	fillStored     = "stored"
+	fillWriteError = "write_error"
+	fillTooLarge   = "too_large"
+	fillAborted    = "aborted"
+)
+
+func newCacheFillBody(body io.ReadCloser, pending PendingEntry, maxObjectSize int64, result *string) io.ReadCloser {
 	return &cacheFillBody{
 		body: body, pending: pending, maxObjectSize: maxObjectSize,
-		active: true, onError: onError,
+		active: true, result: result,
 	}
 }
 
@@ -56,45 +62,45 @@ func (b *cacheFillBody) Read(buffer []byte) (int, error) {
 	count, readErr := b.body.Read(buffer)
 	if count > 0 && b.active {
 		if b.maxObjectSize > 0 && b.written+int64(count) > b.maxObjectSize {
-			b.abort(false)
+			b.abort(fillTooLarge)
 		} else {
 			written, writeErr := b.pending.Write(buffer[:count])
 			b.written += int64(written)
 			if writeErr != nil || written != count {
-				b.abort(true)
+				b.abort(fillWriteError)
 			}
 		}
 	}
 
 	if readErr == io.EOF {
-		b.finished = true
 		if b.active {
 			b.active = false
 			if err := b.pending.Commit(); err != nil {
-				b.onError()
+				*b.result = fillWriteError
+			} else {
+				*b.result = fillStored
 			}
 		}
 	} else if readErr != nil {
-		b.abort(false)
+		b.abort(fillAborted)
 	}
 	return count, readErr
 }
 
 func (b *cacheFillBody) Close() error {
-	if !b.finished {
-		b.abort(false)
-	}
+	b.abort(fillAborted)
 	return b.body.Close()
 }
 
-func (b *cacheFillBody) abort(recordError bool) {
+func (b *cacheFillBody) abort(result string) {
 	if !b.active {
 		return
 	}
 	b.active = false
-	if err := b.pending.Abort(); err != nil || recordError {
-		b.onError()
+	if err := b.pending.Abort(); err != nil {
+		result = fillWriteError
 	}
+	*b.result = result
 }
 
 type flightBody struct {

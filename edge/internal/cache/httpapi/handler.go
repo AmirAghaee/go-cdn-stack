@@ -13,7 +13,11 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const streamBufferSize = 32 * 1024
+const (
+	streamBufferSize  = 32 * 1024
+	cacheStatusHeader = "Cache-Status"
+	cacheName         = "go-cdn-edge"
+)
 
 var streamBufferPool = sync.Pool{
 	New: func() any { return make([]byte, streamBufferSize) },
@@ -43,18 +47,42 @@ func (h *Handler) handle(c *gin.Context) {
 		Header: header, Body: c.Request.Body, ClientIP: clientIP,
 		ForwardedFor: forwardedFor, Scheme: scheme,
 	})
-	for key, values := range proxyheaders.EndToEnd(response.Header) {
+	var bytesWritten int64
+	streamErr := io.ErrUnexpectedEOF
+	defer func() {
+		if err := response.Finish(bytesWritten, streamErr); err != nil {
+			log.Printf("operation=close_edge_response error=%q", err)
+		}
+	}()
+
+	responseHeader := proxyheaders.EndToEnd(response.Header)
+	responseHeader.Del(cacheStatusHeader)
+	for key, values := range responseHeader {
 		for _, value := range values {
 			c.Writer.Header().Add(key, value)
 		}
 	}
-	defer response.Body.Close()
+	if !response.Local {
+		switch response.CacheStatus {
+		case cache.StatusHit:
+			c.Writer.Header().Set(cacheStatusHeader, cacheName+"; hit")
+		case cache.StatusMiss:
+			c.Writer.Header().Set(cacheStatusHeader, cacheName+"; fwd=miss")
+		case cache.StatusBypass:
+			c.Writer.Header().Set(cacheStatusHeader, cacheName+"; fwd=bypass")
+		}
+	}
 	c.Status(response.StatusCode)
 	c.Writer.Flush()
+	if c.Request.Method == http.MethodHead {
+		streamErr = nil
+		return
+	}
 	buffer := streamBufferPool.Get().([]byte)
 	defer streamBufferPool.Put(buffer)
-	if _, err := io.CopyBuffer(c.Writer, response.Body, buffer); err != nil {
-		log.Printf("operation=stream_edge_response error=%q", err)
+	bytesWritten, streamErr = io.CopyBuffer(c.Writer, response.Body, buffer)
+	if streamErr != nil {
+		log.Printf("operation=stream_edge_response error=%q", streamErr)
 		panic(http.ErrAbortHandler)
 	}
 }

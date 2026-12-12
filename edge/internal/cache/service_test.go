@@ -25,6 +25,7 @@ type fakeCacheStore struct {
 	gets      int
 	begins    int
 	aborts    int
+	beginErr  error
 	writeErr  error
 	commitErr error
 }
@@ -37,6 +38,9 @@ func (f *fakeCacheStore) Get(key string) (Entry, bool) {
 
 func (f *fakeCacheStore) Begin(key string, item EntryMetadata) (PendingEntry, error) {
 	f.begins++
+	if f.beginErr != nil {
+		return nil, f.beginErr
+	}
 	return &fakePendingEntry{store: f, key: key, metadata: item}, nil
 }
 
@@ -92,14 +96,15 @@ func (f *fakeOrigin) Fetch(_ context.Context, request OriginRequest) (OriginResp
 type fakeMetrics struct{}
 
 func (fakeMetrics) RecordRequest(string, string, string, time.Duration) {}
-func (fakeMetrics) RecordCacheHit(string)                               {}
-func (fakeMetrics) RecordCacheMiss(string)                              {}
 func (fakeMetrics) RecordOriginRequest(string, string, time.Duration)   {}
 func (fakeMetrics) RecordBytesReceived(string, int64)                   {}
-func (fakeMetrics) RecordBytesSent(string, string, int64)               {}
 func (fakeMetrics) RecordError(string, string)                          {}
 
+func (fakeMetrics) RecordCacheResponse(string, string, string, int64) {}
+func (fakeMetrics) RecordCacheFill(string)                            {}
+
 type hostRecordingMetrics struct {
+	fakeMetrics
 	hosts []string
 }
 
@@ -110,14 +115,12 @@ func (m *hostRecordingMetrics) record(host string) {
 func (m *hostRecordingMetrics) RecordRequest(host, _, _ string, _ time.Duration) {
 	m.record(host)
 }
-func (m *hostRecordingMetrics) RecordCacheHit(host string)  { m.record(host) }
-func (m *hostRecordingMetrics) RecordCacheMiss(host string) { m.record(host) }
 func (m *hostRecordingMetrics) RecordOriginRequest(host, _ string, _ time.Duration) {
 	m.record(host)
 }
-func (m *hostRecordingMetrics) RecordBytesReceived(host string, _ int64) { m.record(host) }
-func (m *hostRecordingMetrics) RecordBytesSent(host, _ string, _ int64)  { m.record(host) }
-func (m *hostRecordingMetrics) RecordError(host, _ string)               { m.record(host) }
+func (m *hostRecordingMetrics) RecordBytesReceived(host string, _ int64)       { m.record(host) }
+func (m *hostRecordingMetrics) RecordCacheResponse(host, _, _ string, _ int64) { m.record(host) }
+func (m *hostRecordingMetrics) RecordError(host, _ string)                     { m.record(host) }
 
 type concurrentCacheStore struct {
 	mu    sync.Mutex
@@ -339,14 +342,18 @@ func TestConfigurationChangesDoNotReuseCachedContent(t *testing.T) {
 			if got := readResponseBody(t, response); got != "current-content" {
 				t.Fatalf("response body = %q, want current origin content", got)
 			}
-			if response.CacheStatus != "miss" {
-				t.Fatalf("cache status = %q, want miss", response.CacheStatus)
+			wantStatus := StatusMiss
+			if test.ttl == 0 {
+				wantStatus = StatusBypass
+			}
+			if response.CacheStatus != wantStatus {
+				t.Fatalf("cache status = %q, want %q", response.CacheStatus, wantStatus)
 			}
 			if origin.calls != 1 {
 				t.Fatalf("origin calls = %d, want 1", origin.calls)
 			}
-			if test.ttl == 0 && store.begins != 0 {
-				t.Fatalf("cache begins = %d, want 0 when caching is disabled", store.begins)
+			if test.ttl == 0 && (store.gets != 0 || store.begins != 0) {
+				t.Fatalf("cache gets=%d begins=%d, want neither when caching is disabled", store.gets, store.begins)
 			}
 		})
 	}
@@ -669,7 +676,7 @@ func TestResponseCacheAdmissionRejectsUnsafeResponses(t *testing.T) {
 			})
 
 			_ = readResponseBody(t, response)
-			if response.CacheStatus != "miss" || store.begins != 0 {
+			if response.CacheStatus != StatusBypass || store.begins != 0 {
 				t.Fatalf("cache status=%q begins=%d", response.CacheStatus, store.begins)
 			}
 		})
@@ -880,11 +887,12 @@ func stream(body string) io.ReadCloser {
 func readResponseBody(t *testing.T, response Response) string {
 	t.Helper()
 	body, err := io.ReadAll(response.Body)
+	closeErr := response.Finish(int64(len(body)), err)
 	if err != nil {
 		t.Fatalf("read response body: %v", err)
 	}
-	if err := response.Body.Close(); err != nil {
-		t.Fatalf("close response body: %v", err)
+	if closeErr != nil {
+		t.Fatalf("close response body: %v", closeErr)
 	}
 	return string(body)
 }
@@ -896,4 +904,99 @@ func mustCDN(t *testing.T, ttl uint) cdn.CDN {
 		t.Fatal(err)
 	}
 	return item
+}
+
+type cacheResponseObservation struct {
+	outcome, reason string
+	bytes           int64
+}
+
+type recordingCacheMetrics struct {
+	fakeMetrics
+	responses []cacheResponseObservation
+	fills     []string
+	errors    []string
+}
+
+func (m *recordingCacheMetrics) RecordCacheResponse(_, outcome, reason string, bytes int64) {
+	m.responses = append(m.responses, cacheResponseObservation{outcome, reason, bytes})
+}
+
+func (m *recordingCacheMetrics) RecordCacheFill(result string) { m.fills = append(m.fills, result) }
+func (m *recordingCacheMetrics) RecordError(_, kind string)    { m.errors = append(m.errors, kind) }
+
+func TestCacheTelemetryAtResponseCompletion(t *testing.T) {
+	diskErr := errors.New("disk full")
+	tests := map[string]struct {
+		proxyOnly, incomplete bool
+		header                map[string][]string
+		begin, write, commit  error
+		maxSize               int64
+		outcome, reason, fill string
+		wantError             string
+	}{
+		"cold fill":                {outcome: StatusMiss, reason: reasonNone, fill: fillStored},
+		"proxy only":               {proxyOnly: true, outcome: StatusBypass, reason: reasonProxyOnly},
+		"credentials":              {header: map[string][]string{"Cookie": {"session=secret"}}, outcome: StatusBypass, reason: reasonRequestCredentials},
+		"request policy":           {header: map[string][]string{"Range": {"bytes=0-9"}}, outcome: StatusBypass, reason: reasonNone},
+		"origin ineligible":        {maxSize: 1, outcome: StatusBypass, reason: reasonOriginIneligible},
+		"begin error":              {begin: diskErr, outcome: StatusMiss, reason: reasonNone, fill: fillWriteError, wantError: "cache_write"},
+		"write error":              {write: diskErr, outcome: StatusMiss, reason: reasonNone, fill: fillWriteError, wantError: "cache_write"},
+		"commit error":             {commit: diskErr, outcome: StatusMiss, reason: reasonNone, fill: fillWriteError, wantError: "cache_write"},
+		"client write interrupted": {incomplete: true, outcome: StatusMiss, reason: reasonNone, fill: fillAborted, wantError: "response_incomplete"},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			ttl := uint(60)
+			if tt.proxyOnly {
+				ttl = 0
+			}
+			item := mustCDN(t, ttl)
+			store := &fakeCacheStore{items: make(map[string]Entry), beginErr: tt.begin, writeErr: tt.write, commitErr: tt.commit}
+			metrics := &recordingCacheMetrics{}
+			service := NewService(fakeCDNStore{item: item}, store, &fakeOrigin{}, metrics, tt.maxSize)
+			request := Request{Method: http.MethodGet, Host: item.Domain(), URI: "/asset", Header: tt.header}
+			response := service.Handle(context.Background(), request)
+			var bytesWritten int64
+			var streamErr error
+			if tt.incomplete {
+				if n, err := response.Body.Read(make([]byte, 5)); n != 5 || err != nil {
+					t.Fatalf("upstream read = %d, %v", n, err)
+				}
+				bytesWritten, streamErr = 2, io.ErrShortWrite
+			} else {
+				body, err := io.ReadAll(response.Body)
+				if err != nil || string(body) != "image" {
+					t.Fatalf("body = %q, %v", body, err)
+				}
+				bytesWritten = int64(len(body))
+			}
+			if len(metrics.responses) != 0 || len(metrics.fills) != 0 || len(metrics.errors) != 0 {
+				t.Fatalf("recorded telemetry before completion: %+v", metrics)
+			}
+			if err := response.Finish(bytesWritten, streamErr); err != nil {
+				t.Fatal(err)
+			}
+			want := cacheResponseObservation{tt.outcome, tt.reason, bytesWritten}
+			if got := metrics.responses; len(got) != 1 || got[0] != want {
+				t.Fatalf("responses = %v, want [%v]", got, want)
+			}
+			if got := strings.Join(metrics.fills, ","); got != tt.fill {
+				t.Fatalf("fills = %q, want %q", got, tt.fill)
+			}
+			if got := strings.Join(metrics.errors, ","); got != tt.wantError {
+				t.Fatalf("errors = %q, want %q", got, tt.wantError)
+			}
+			if tt.fill == fillStored {
+				warm := service.Handle(context.Background(), request)
+				if got := readResponseBody(t, warm); got != "image" {
+					t.Fatalf("warm body = %q", got)
+				}
+				want := cacheResponseObservation{StatusHit, reasonNone, 5}
+				if got := metrics.responses; len(got) != 2 || got[1] != want || len(metrics.fills) != 1 {
+					t.Fatalf("warm telemetry = %+v, want one new hit and no new fills", metrics)
+				}
+			}
+		})
+	}
 }

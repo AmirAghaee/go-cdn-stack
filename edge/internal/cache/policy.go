@@ -11,12 +11,13 @@ import (
 type requestCachePolicy struct {
 	bypass       bool
 	onlyIfCached bool
+	credentials  bool
 }
 
 func evaluateRequestCachePolicy(request Request) requestCachePolicy {
 	policy := requestCachePolicy{}
-	if hasHeader(request.Header, "Authorization") ||
-		hasHeader(request.Header, "Cookie") ||
+	policy.credentials = hasHeader(request.Header, "Authorization") || hasHeader(request.Header, "Cookie")
+	if policy.credentials ||
 		hasHeader(request.Header, "Range") ||
 		hasConditionalHeader(request.Header) {
 		policy.bypass = true

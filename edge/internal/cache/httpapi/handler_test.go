@@ -8,8 +8,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/AmirAghaee/go-cdn-stack/edge/internal/cache"
+	"github.com/AmirAghaee/go-cdn-stack/edge/internal/cdn"
 	"github.com/gin-gonic/gin"
 )
 
@@ -61,6 +63,98 @@ func TestHandlerMapsHTTPRequestAndApplicationResponse(t *testing.T) {
 	}
 	if !body.closed {
 		t.Fatal("response body was not closed")
+	}
+}
+
+func TestHandlerUsesOnlyEdgeCacheStatus(t *testing.T) {
+	for _, tt := range []struct {
+		outcome, want string
+		local         bool
+	}{
+		{outcome: cache.StatusHit, want: "go-cdn-edge; hit"},
+		{outcome: cache.StatusMiss, want: "go-cdn-edge; fwd=miss"},
+		{outcome: cache.StatusBypass, want: "go-cdn-edge; fwd=bypass"},
+		{outcome: cache.StatusMiss, local: true},
+	} {
+		t.Run(tt.outcome+"/"+tt.want, func(t *testing.T) {
+			service := &fakeService{response: cache.Response{
+				StatusCode: http.StatusOK, CacheStatus: tt.outcome, Local: tt.local,
+				Body: io.NopCloser(strings.NewReader("body")),
+				Header: map[string][]string{
+					"cache-status": {"Upstream; hit", "go-cdn-edge; fwd=miss"},
+					"Cache-Status": {"go-cdn-edge; hit"},
+				},
+			}}
+			router := gin.New()
+			New(service).Register(router)
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/asset", nil))
+			values := response.Result().Header.Values("Cache-Status")
+			if tt.want == "" && len(values) != 0 || tt.want != "" && (len(values) != 1 || values[0] != tt.want) {
+				t.Fatalf("cache status = %v, want %q", values, tt.want)
+			}
+		})
+	}
+}
+
+func TestHandlerRecordsBytesAcceptedByResponseWriter(t *testing.T) {
+	item, err := cdn.New("id", "cdn.example", "https://origin.example", true, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metrics := &streamMetrics{}
+	body := &trackedBody{Reader: strings.NewReader("response body")}
+	service := cache.NewService(oneCDN{item}, nil, fixedOrigin{body}, metrics, 0)
+	router := gin.New()
+	New(service).Register(router)
+	writer := shortResponseWriter{httptest.NewRecorder()}
+	defer func() {
+		if got := recover(); got != http.ErrAbortHandler {
+			t.Fatalf("panic = %v, want http.ErrAbortHandler", got)
+		}
+		if writer.Body.String() != "res" || !body.closed {
+			t.Fatalf("written body = %q, stream closed = %v", writer.Body.String(), body.closed)
+		}
+		if metrics.responses != 1 || metrics.bytes != 3 || metrics.incomplete != 1 {
+			t.Fatalf("response telemetry = %+v", metrics)
+		}
+	}()
+	router.ServeHTTP(writer, httptest.NewRequest(http.MethodGet, "http://cdn.example/asset", nil))
+}
+
+type shortResponseWriter struct{ *httptest.ResponseRecorder }
+
+func (w shortResponseWriter) Write(p []byte) (int, error) {
+	n, _ := w.ResponseRecorder.Write(p[:3])
+	return n, io.ErrShortWrite
+}
+
+type oneCDN struct{ item cdn.CDN }
+
+func (s oneCDN) FindByDomain(host string) (cdn.CDN, bool) { return s.item, host == s.item.Domain() }
+
+type fixedOrigin struct{ body io.ReadCloser }
+
+func (o fixedOrigin) Fetch(context.Context, cache.OriginRequest) (cache.OriginResponse, error) {
+	return cache.OriginResponse{StatusCode: http.StatusOK, Body: o.body, ContentLength: -1}, nil
+}
+
+type streamMetrics struct {
+	responses, incomplete int
+	bytes                 int64
+}
+
+func (*streamMetrics) RecordRequest(string, string, string, time.Duration) {}
+func (*streamMetrics) RecordOriginRequest(string, string, time.Duration)   {}
+func (*streamMetrics) RecordBytesReceived(string, int64)                   {}
+func (*streamMetrics) RecordCacheFill(string)                              {}
+func (m *streamMetrics) RecordCacheResponse(_, _, _ string, bytes int64) {
+	m.responses++
+	m.bytes += bytes
+}
+func (m *streamMetrics) RecordError(_, kind string) {
+	if kind == "response_incomplete" {
+		m.incomplete++
 	}
 }
 
