@@ -3,26 +3,105 @@ import { AlertTriangle, Clock3, Edit3, Globe2, Plus, RefreshCw, Search, Trash2 }
 import { useMemo, useState, type FormEvent } from 'react'
 import { Button, EmptyState, Field, inputClass, LoadingRows, Modal } from '../components/ui'
 import { api } from '../lib/api'
+import { buildOrigin, emptyOrigin, splitOrigin, type OriginFields } from '../lib/origin'
 import { useToast } from '../lib/toast-context'
 import type { CDN, CDNInput } from '../types'
 
-const emptyForm: CDNInput = { domain: '', origin: '', cache_ttl: 60, is_active: true }
+const emptyForm = { domain: '', cache_ttl: 60, is_active: true }
 
 function CDNForm({ cdn, busy, onSubmit, onClose }: { cdn?: CDN, busy: boolean, onSubmit: (input: CDNInput) => void, onClose: () => void }) {
-  const [form, setForm] = useState<CDNInput>(cdn ? { domain: cdn.domain, origin: cdn.origin, cache_ttl: cdn.cache_ttl, is_active: cdn.is_active } : emptyForm)
+  const [form, setForm] = useState(cdn ? { domain: cdn.domain, cache_ttl: cdn.cache_ttl, is_active: cdn.is_active } : emptyForm)
+  const [initialOrigin] = useState(() => cdn ? splitOrigin(cdn.origin, true) ?? { ...emptyOrigin, host: cdn.origin } : emptyOrigin)
+  const [origin, setOrigin] = useState(initialOrigin)
+  const [advanced, setAdvanced] = useState(Boolean(initialOrigin.port || initialOrigin.path))
   const [errors, setErrors] = useState<Record<string, string>>({})
+  const parsed = buildOrigin(origin)
+  const initialURL = buildOrigin(initialOrigin)
+  const previewURL = 'url' in parsed ? parsed.url : undefined
+  const unchanged = origin === initialOrigin || ('url' in initialURL && initialURL.url === previewURL)
+  const originURL = cdn && unchanged ? cdn.origin : previewURL
+
+  function changeOrigin(value: OriginFields) {
+    setOrigin(value)
+    setErrors({ ...errors, origin: '' })
+  }
+
+  function changeHost(host: string) {
+    const pasted = splitOrigin(host)
+    if (pasted) {
+      changeOrigin(pasted)
+      if (pasted.port || pasted.path) setAdvanced(true)
+    } else {
+      changeOrigin({ ...origin, host })
+    }
+  }
+
   function submit(event: FormEvent) {
     event.preventDefault()
     const nextErrors: Record<string, string> = {}
     const domain = form.domain.trim().toLowerCase()
-    const origin = form.origin.trim()
     if (!domain) nextErrors.domain = 'Domain is required.'
-    try { const url = new URL(origin); if (!['http:', 'https:'].includes(url.protocol)) nextErrors.origin = 'Origin must use HTTP or HTTPS.' } catch { nextErrors.origin = 'Enter a valid origin URL.' }
+    if (originURL === undefined && 'error' in parsed) {
+      nextErrors.origin = parsed.error
+      if (origin.port || origin.path) setAdvanced(true)
+    }
     if (!Number.isInteger(form.cache_ttl) || form.cache_ttl < 0) nextErrors.cache_ttl = 'TTL must be a whole number of zero or greater.'
     setErrors(nextErrors)
-    if (!Object.keys(nextErrors).length) onSubmit({ ...form, domain, origin })
+    if (!Object.keys(nextErrors).length && originURL !== undefined) onSubmit({ ...form, domain, origin: originURL })
   }
-  return <form onSubmit={submit}><div className="space-y-5 p-6"><Field label="Domain" error={errors.domain}><input className={inputClass} value={form.domain} onChange={(event) => setForm({ ...form, domain: event.target.value })} placeholder="cdn.example.com" autoFocus /></Field><Field label="Origin URL" error={errors.origin}><input className={inputClass} value={form.origin} onChange={(event) => setForm({ ...form, origin: event.target.value })} placeholder="https://origin.example.com" /></Field><Field label="Cache TTL (seconds)" error={errors.cache_ttl}><input className={inputClass} type="number" min="0" step="1" value={form.cache_ttl} onChange={(event) => setForm({ ...form, cache_ttl: Number(event.target.value) })} /></Field><label className="flex items-center justify-between rounded-2xl border border-slate-200 bg-slate-50 p-4"><span><span className="block text-sm font-semibold text-slate-800">Active configuration</span><span className="mt-1 block text-xs text-slate-500">Allow edges to serve this domain.</span></span><input type="checkbox" checked={form.is_active} onChange={(event) => setForm({ ...form, is_active: event.target.checked })} className="size-5 accent-red-600" /></label></div><div className="flex justify-end gap-3 border-t border-slate-100 px-6 py-4"><Button type="button" variant="secondary" onClick={onClose}>Cancel</Button><Button disabled={busy}>{busy ? 'Saving…' : cdn ? 'Save changes' : 'Create CDN'}</Button></div></form>
+
+  return (
+    <form onSubmit={submit}>
+      <div className="space-y-5 p-6">
+        <Field label="Domain" error={errors.domain}>
+          <input className={inputClass} value={form.domain} onChange={(event) => setForm({ ...form, domain: event.target.value })} placeholder="cdn.example.com" autoFocus />
+        </Field>
+        <div className="space-y-3">
+          <div className="grid gap-3 sm:grid-cols-[7rem_minmax(0,1fr)]">
+            <Field label="Origin protocol">
+              <select className={inputClass} value={origin.protocol} onChange={(event) => changeOrigin({ ...origin, protocol: event.target.value === 'http' ? 'http' : 'https' })}>
+                <option value="https">HTTPS</option>
+                <option value="http">HTTP</option>
+              </select>
+            </Field>
+            <Field label="Origin address">
+              <input className={inputClass} value={origin.host} onChange={(event) => changeHost(event.target.value)} placeholder="origin.example.com" autoCapitalize="none" spellCheck={false} aria-describedby="origin-address-hint" />
+            </Field>
+          </div>
+          <p id="origin-address-hint" className="text-xs text-slate-500">Enter a hostname or IP address, or paste a full origin URL.</p>
+          <button type="button" className="text-sm font-medium text-slate-700 underline underline-offset-4" aria-expanded={advanced} aria-controls="origin-advanced" onClick={() => setAdvanced(!advanced)}>
+            Advanced origin settings
+          </button>
+          <div id="origin-advanced" hidden={!advanced}>
+            <div className="grid gap-3 sm:grid-cols-[7rem_minmax(0,1fr)]">
+              <Field label="Port (optional)">
+                <input className={inputClass} inputMode="numeric" value={origin.port} placeholder={origin.protocol === 'http' ? '80' : '443'} onChange={(event) => changeOrigin({ ...origin, port: event.target.value })} />
+              </Field>
+              <Field label="Base path (optional)">
+                <input className={inputClass} value={origin.path} placeholder="/assets" onChange={(event) => changeOrigin({ ...origin, path: event.target.value })} />
+              </Field>
+            </div>
+          </div>
+          {errors.origin && <p role="alert" className="text-xs text-red-600">{errors.origin}</p>}
+          {previewURL && <p className="text-xs text-slate-500">Origin URL <code className="break-all text-slate-700">{originURL}</code></p>}
+        </div>
+        <Field label="Cache TTL (seconds)" error={errors.cache_ttl}>
+          <input className={inputClass} type="number" min="0" step="1" value={form.cache_ttl} onChange={(event) => setForm({ ...form, cache_ttl: Number(event.target.value) })} />
+        </Field>
+        <label className="flex items-center justify-between rounded-2xl border border-slate-200 bg-slate-50 p-4">
+          <span>
+            <span className="block text-sm font-semibold text-slate-800">Active configuration</span>
+            <span className="mt-1 block text-xs text-slate-500">Allow edges to serve this domain.</span>
+          </span>
+          <input type="checkbox" checked={form.is_active} onChange={(event) => setForm({ ...form, is_active: event.target.checked })} className="size-5 accent-red-600" />
+        </label>
+      </div>
+      <div className="flex justify-end gap-3 border-t border-slate-100 px-6 py-4">
+        <Button type="button" variant="secondary" onClick={onClose}>Cancel</Button>
+        <Button disabled={busy}>{busy ? 'Saving…' : cdn ? 'Save changes' : 'Create CDN'}</Button>
+      </div>
+    </form>
+  )
 }
 
 export function CDNsPage() {
