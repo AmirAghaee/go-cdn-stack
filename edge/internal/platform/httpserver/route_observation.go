@@ -36,6 +36,9 @@ func appliedRouteHash(routes AppliedRoutes, host string) string {
 	}
 	// The panel computes the same tuple from its desired route.
 	tuple := fmt.Sprintf("%q\n%q\n%q\n%t\n%d", item.ID(), item.Domain(), strings.TrimRight(item.Origin(), "/"), item.IsActive(), item.CacheTTL())
+	if version := item.CachePolicyVersion(); version != "" {
+		tuple += fmt.Sprintf("\n%q", version)
+	}
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(tuple)))
 }
 

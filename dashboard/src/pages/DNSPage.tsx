@@ -1,3 +1,5 @@
+import { CacheModeField, CachePolicyFields } from '../components/CachePolicyFields'
+import { cachePolicyFromInput, cachePolicyInput, initialCacheMode } from '../lib/cachePolicy'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertCircle, ArrowLeft, ChevronRight, Cloud, Globe2, Network, Plus, Trash2 } from 'lucide-react'
 import { useState, type FormEvent } from 'react'
@@ -6,7 +8,7 @@ import { Button, EmptyState, Field, inputClass, LoadingRows, Modal } from '../co
 import { CertificateFleet } from '../components/CertificateFleet'
 import { api } from '../lib/api'
 import { useToast } from '../lib/toast-context'
-import type { DNSDomain, DNSRecordSet, DNSRecordType, DNSZone } from '../types'
+import type { CacheMode, DNSDomain, DNSRecordSet, DNSRecordType, DNSZone } from '../types'
 
 const domainsKey = ['dns-domains'] as const
 const recordTypes: DNSRecordType[] = ['A', 'AAAA', 'CNAME', 'TXT', 'MX']
@@ -26,6 +28,8 @@ function RecordForm({ initial, save, close, busy, canPublish, enableProxy }: {
   canPublish: boolean
   enableProxy?: boolean
 }) {
+  const [mode, setMode] = useState(() => initialCacheMode(initial?.proxy ?? { cache_ttl: 0 }))
+  const [cachePolicy, setCachePolicy] = useState(() => cachePolicyInput(initial?.proxy?.cache_policy))
   const [owner, setOwner] = useState(initial?.owner ?? '')
   const [type, setType] = useState<DNSRecordType>(initial?.type ?? 'A')
   const [ttl, setTTL] = useState(initial?.ttl ?? 60)
@@ -36,6 +40,11 @@ function RecordForm({ initial, save, close, busy, canPublish, enableProxy }: {
   const isProxy = type === 'A' && proxied
   const hasLegacyRoute = Boolean(initial?.route && !initial.proxy && initial.owner === owner)
 
+  function changeMode(value: CacheMode) {
+    setMode(value)
+    if (value !== 'proxy_only' && cacheTTL === 0) setCacheTTL(60)
+  }
+
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const submitter = (event.nativeEvent as SubmitEvent).submitter
@@ -44,7 +53,7 @@ function RecordForm({ initial, save, close, busy, canPublish, enableProxy }: {
     const entries = type === 'TXT' ? lines : lines.map((value) => value.trim()).filter(Boolean)
     const record: DNSRecordSet = { owner, type, ttl, values: entries }
     if (isProxy && origin.trim()) {
-      record.proxy = { origin: origin.trim(), cache_ttl: cacheTTL }
+      record.proxy = { origin: origin.trim(), cache_ttl: cacheTTL, cache_mode: mode, cache_policy: mode === 'selective' ? cachePolicyFromInput(cachePolicy) : undefined }
     } else if (isProxy) {
       record.route = initial?.route
       record.values = []
@@ -75,10 +84,11 @@ function RecordForm({ initial, save, close, busy, canPublish, enableProxy }: {
             <input className={inputClass} type="url" required={!hasLegacyRoute} placeholder="https://origin.example.com" value={origin} onChange={(e) => setOrigin(e.target.value)} />
           </Field>
           {hasLegacyRoute && !origin && <p className="text-xs text-slate-500">Enter an origin to manage this route from the DNS record.</p>}
-          <Field label="Cache TTL (seconds)">
-            <input className={inputClass} type="number" required min="0" step="1" value={cacheTTL} onChange={(e) => setCacheTTL(e.target.valueAsNumber)} />
-            <span className="mt-1 block text-xs font-normal text-slate-500">Use 0 to disable caching.</span>
-          </Field>
+          <CacheModeField value={mode} onChange={changeMode} />
+          {mode !== 'proxy_only' && <Field label="Cache TTL (seconds)">
+            <input className={inputClass} type="number" required min="1" step="1" value={cacheTTL} onChange={(e) => setCacheTTL(e.target.valueAsNumber)} />
+          </Field>}
+          {mode === 'selective' && <CachePolicyFields value={cachePolicy} onChange={setCachePolicy} />}
         </>}
         {(!isProxy || !hasLegacyRoute || origin) && <Field label={isProxy ? 'DNS-only IPv4 addresses (optional)' : 'Values (one per line)'}>
           <textarea className={`${inputClass} h-20 py-2`} required={!isProxy && type !== 'TXT'} value={values} onChange={(e) => setValues(e.target.value)}
@@ -255,7 +265,7 @@ function DomainRecords({ domain, onDeleted }: { domain: DNSDomain; onDeleted: ()
               <td className="p-2 font-semibold">{withoutDot(record.owner)}</td><td className="p-2">{record.type}</td><td className="p-2">{record.ttl}</td>
               <td className="p-2">{record.proxy_status ? proxyLabels[record.proxy_status] : 'DNS only'}</td>
               <td className="max-w-72 break-all p-2">{record.proxy?.origin ?? record.route ?? record.values?.join(', ')}
-                {record.proxy && <span className="block text-xs text-slate-500">{record.proxy.cache_ttl ? `Cache TTL ${record.proxy.cache_ttl}s` : 'Cache disabled'}</span>}
+                {record.proxy && <span className="block text-xs text-slate-500">{initialCacheMode(record.proxy) === 'proxy_only' || record.proxy.cache_ttl === 0 ? 'Proxy only' : `Cache TTL ${record.proxy.cache_ttl}s`}</span>}
               </td>
               <td className="whitespace-nowrap p-2">
                 {record.type === 'A' && !record.route && <Button variant="ghost" disabled={publishing}

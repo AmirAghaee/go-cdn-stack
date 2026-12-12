@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/AmirAghaee/go-cdn-stack/control-panel/internal/cdn"
+	cdndomain "github.com/AmirAghaee/go-cdn-stack/control-panel/internal/cdn/domain"
 	"github.com/AmirAghaee/go-cdn-stack/control-panel/internal/certificate/fleet"
 	dnsmongo "github.com/AmirAghaee/go-cdn-stack/control-panel/internal/dnszone/adapter/out/mongodb"
 	"github.com/AmirAghaee/go-cdn-stack/control-panel/internal/dnszone/adapter/out/powerdns"
@@ -68,7 +69,8 @@ type dnsProxyRoutes struct {
 }
 
 func (r dnsProxyRoutes) EnsureProxy(ctx context.Context, host string, proxy domain.ProxyConfig) error {
-	if err := r.cdn.EnsureActive(ctx, host, proxy.Origin, proxy.CacheTTL); err != nil {
+	settings := cdndomain.CacheSettings{Mode: proxy.CacheMode, Policy: proxy.CachePolicy}
+	if err := r.cdn.EnsureActive(ctx, host, proxy.Origin, proxy.CacheTTL, settings); err != nil {
 		return err
 	}
 	return r.fleet.Request(ctx, host)

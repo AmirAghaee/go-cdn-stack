@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"time"
 
+	cdndomain "github.com/AmirAghaee/go-cdn-stack/control-panel/internal/cdn/domain"
 	"github.com/AmirAghaee/go-cdn-stack/control-panel/internal/dnszone/application"
 	"github.com/AmirAghaee/go-cdn-stack/control-panel/internal/dnszone/domain"
 	"github.com/gin-gonic/gin"
@@ -90,8 +91,16 @@ type recordDTO struct {
 }
 
 type proxyDTO struct {
-	Origin   string `json:"origin"`
-	CacheTTL uint   `json:"cache_ttl"`
+	Origin      string              `json:"origin"`
+	CacheTTL    uint                `json:"cache_ttl"`
+	CacheMode   cdndomain.CacheMode `json:"cache_mode,omitempty"`
+	CachePolicy *cachePolicyDTO     `json:"cache_policy,omitempty"`
+}
+
+type cachePolicyDTO struct {
+	Path        string   `json:"path,omitempty"`
+	ContentType string   `json:"content_type,omitempty"`
+	Extensions  []string `json:"extensions,omitempty"`
 }
 
 type zoneDTO struct {
@@ -133,7 +142,7 @@ func (h *Handler) get(c *gin.Context) {
 		dto := recordDTO{Owner: record.Owner, Type: record.Type, TTL: record.TTL, Values: record.Values, Route: record.Route}
 		dto.ProxyStatus = view.ProxyStatus(record)
 		if record.Proxy != nil {
-			dto.Proxy = &proxyDTO{Origin: record.Proxy.Origin, CacheTTL: record.Proxy.CacheTTL}
+			dto.Proxy = &proxyDTO{Origin: record.Proxy.Origin, CacheTTL: record.Proxy.CacheTTL, CacheMode: record.Proxy.CacheMode, CachePolicy: (*cachePolicyDTO)(record.Proxy.CachePolicy)}
 		}
 		response.Records = append(response.Records, dto)
 	}
@@ -162,7 +171,7 @@ func (h *Handler) edit(c *gin.Context) {
 	for _, record := range body.Records {
 		item := domain.RecordSet{Owner: record.Owner, Type: record.Type, TTL: record.TTL, Values: record.Values, Route: record.Route}
 		if record.Proxy != nil {
-			item.Proxy = &domain.ProxyConfig{Origin: record.Proxy.Origin, CacheTTL: record.Proxy.CacheTTL}
+			item.Proxy = &domain.ProxyConfig{Origin: record.Proxy.Origin, CacheTTL: record.Proxy.CacheTTL, CacheMode: record.Proxy.CacheMode, CachePolicy: (*cdndomain.CachePolicy)(record.Proxy.CachePolicy)}
 		}
 		records = append(records, item)
 	}

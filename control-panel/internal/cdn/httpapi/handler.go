@@ -38,7 +38,7 @@ func (h *Handler) create(c *gin.Context) {
 		return
 	}
 
-	if err := h.service.Create(c.Request.Context(), body.Origin, body.Domain, body.IsActive, body.CacheTTL); err != nil {
+	if err := h.service.Create(c.Request.Context(), body.Origin, body.Domain, body.IsActive, body.CacheTTL, body.cacheSettings()); err != nil {
 		routeError(c, err)
 		return
 	}
@@ -76,7 +76,7 @@ func (h *Handler) update(c *gin.Context) {
 		return
 	}
 
-	err := h.service.Update(c.Request.Context(), c.Param("id"), body.Origin, body.Domain, body.IsActive, body.CacheTTL)
+	err := h.service.Update(c.Request.Context(), c.Param("id"), body.Origin, body.Domain, body.IsActive, body.CacheTTL, body.cacheSettings())
 	if err != nil {
 		routeError(c, err)
 		return

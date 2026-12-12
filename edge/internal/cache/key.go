@@ -14,7 +14,7 @@ const cacheKeyVersion = "v3"
 
 func cacheKey(item cdn.CDN, uri string, header map[string][]string) string {
 	acceptEncoding := normalizeAcceptEncoding(headerValues(header, "Accept-Encoding"))
-	configuration := sha256.Sum256([]byte(fmt.Sprintf(
+	configuration := fmt.Sprintf(
 		"id=%d:%s|domain=%d:%s|origin=%d:%s|active=%t|ttl=%d",
 		len(item.ID()),
 		item.ID(),
@@ -24,11 +24,14 @@ func cacheKey(item cdn.CDN, uri string, header map[string][]string) string {
 		item.Origin(),
 		item.IsActive(),
 		item.CacheTTL(),
-	)))
+	)
+	if version := item.CachePolicyVersion(); version != "" {
+		configuration += fmt.Sprintf("|cache-policy=%q", version)
+	}
 	return fmt.Sprintf(
 		"%s|configuration=%x|host=%d:%s|uri=%d:%s|accept-encoding=%d:%s",
 		cacheKeyVersion,
-		configuration,
+		sha256.Sum256([]byte(configuration)),
 		len(item.Domain()), item.Domain(),
 		len(uri), uri,
 		len(acceptEncoding), acceptEncoding,

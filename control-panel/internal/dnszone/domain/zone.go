@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	cdndomain "github.com/AmirAghaee/go-cdn-stack/control-panel/internal/cdn/domain"
 )
 
 var ErrInvalid = errors.New("invalid DNS configuration")
@@ -26,8 +28,21 @@ type RecordSet struct {
 }
 
 type ProxyConfig struct {
-	Origin   string
-	CacheTTL uint
+	Origin      string
+	CacheTTL    uint
+	CacheMode   cdndomain.CacheMode
+	CachePolicy *cdndomain.CachePolicy
+}
+
+// WithLegacyCacheDefaults resolves a historical configuration before restoring it.
+func (p ProxyConfig) WithLegacyCacheDefaults() ProxyConfig {
+	if p.CacheMode == "" {
+		p.CacheMode = cdndomain.LegacyCacheMode(p.CacheTTL, p.CachePolicy)
+	}
+	if p.CachePolicy == nil {
+		p.CachePolicy = &cdndomain.CachePolicy{}
+	}
+	return p
 }
 
 type Answer struct {

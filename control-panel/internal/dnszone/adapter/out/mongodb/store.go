@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	cdndomain "github.com/AmirAghaee/go-cdn-stack/control-panel/internal/cdn/domain"
 	"github.com/AmirAghaee/go-cdn-stack/control-panel/internal/dnszone/application"
 	"github.com/AmirAghaee/go-cdn-stack/control-panel/internal/dnszone/domain"
 	"go.mongodb.org/mongo-driver/bson"
@@ -27,8 +28,16 @@ type recordDocument struct {
 }
 
 type proxyDocument struct {
-	Origin   string `bson:"origin"`
-	CacheTTL uint   `bson:"cache_ttl"`
+	Origin      string               `bson:"origin"`
+	CacheTTL    uint                 `bson:"cache_ttl"`
+	CacheMode   cdndomain.CacheMode  `bson:"cache_mode,omitempty"`
+	CachePolicy *cachePolicyDocument `bson:"cache_policy,omitempty"`
+}
+
+type cachePolicyDocument struct {
+	Path        string   `bson:"path,omitempty"`
+	ContentType string   `bson:"content_type,omitempty"`
+	Extensions  []string `bson:"extensions,omitempty"`
 }
 
 type revisionDocument struct {
@@ -151,7 +160,7 @@ func revisionFrom(revision application.Revision) revisionDocument {
 	for _, record := range revision.Records {
 		doc := recordDocument{Owner: record.Owner, Type: record.Type, TTL: record.TTL, Values: record.Values, Route: record.Route}
 		if record.Proxy != nil {
-			doc.Proxy = &proxyDocument{Origin: record.Proxy.Origin, CacheTTL: record.Proxy.CacheTTL}
+			doc.Proxy = &proxyDocument{Origin: record.Proxy.Origin, CacheTTL: record.Proxy.CacheTTL, CacheMode: record.Proxy.CacheMode, CachePolicy: (*cachePolicyDocument)(record.Proxy.CachePolicy)}
 		}
 		records = append(records, doc)
 	}
@@ -163,7 +172,7 @@ func (revision revisionDocument) value() application.Revision {
 	for _, record := range revision.Records {
 		item := domain.RecordSet{Owner: record.Owner, Type: record.Type, TTL: record.TTL, Values: record.Values, Route: record.Route}
 		if record.Proxy != nil {
-			item.Proxy = &domain.ProxyConfig{Origin: record.Proxy.Origin, CacheTTL: record.Proxy.CacheTTL}
+			item.Proxy = &domain.ProxyConfig{Origin: record.Proxy.Origin, CacheTTL: record.Proxy.CacheTTL, CacheMode: record.Proxy.CacheMode, CachePolicy: (*cdndomain.CachePolicy)(record.Proxy.CachePolicy)}
 		}
 		records = append(records, item)
 	}

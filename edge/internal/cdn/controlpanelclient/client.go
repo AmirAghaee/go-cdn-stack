@@ -8,20 +8,13 @@ import (
 	"strings"
 
 	"github.com/AmirAghaee/go-cdn-stack/edge/internal/cdn"
+	"github.com/AmirAghaee/go-cdn-stack/edge/internal/cdn/snapshot"
 )
 
 type Client struct {
 	baseURL      string
 	httpClient   *http.Client
 	serviceToken string
-}
-
-type responseDTO struct {
-	ID       string `json:"id"`
-	Domain   string `json:"domain"`
-	Origin   string `json:"origin"`
-	IsActive bool   `json:"is_active"`
-	CacheTTL uint   `json:"cache_ttl"`
 }
 
 func New(baseURL, serviceToken string, httpClient *http.Client) *Client {
@@ -49,14 +42,14 @@ func (c *Client) Fetch(ctx context.Context) ([]cdn.CDN, error) {
 		return nil, fmt.Errorf("unexpected status %d", resp.StatusCode)
 	}
 
-	var payload []responseDTO
+	var payload []snapshot.Route
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 		return nil, fmt.Errorf("decode response: %w", err)
 	}
 
 	items := make([]cdn.CDN, 0, len(payload))
 	for _, dto := range payload {
-		item, err := cdn.New(dto.ID, dto.Domain, dto.Origin, dto.IsActive, dto.CacheTTL)
+		item, err := dto.CDN()
 		if err != nil {
 			return nil, fmt.Errorf("validate CDN %q: %w", dto.Domain, err)
 		}

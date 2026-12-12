@@ -49,6 +49,9 @@ func (r fleetRoutes) Hash(ctx context.Context, hostname string) (string, error) 
 		return "", nil
 	}
 	tuple := fmt.Sprintf("%q\n%q\n%q\n%t\n%d", matched.ID, hostname, strings.TrimRight(matched.Origin, "/"), matched.IsActive, matched.CacheTTL)
+	if version := matched.CachePolicyVersion; version != "" {
+		tuple += fmt.Sprintf("\n%q", version)
+	}
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(tuple))), nil
 }
 

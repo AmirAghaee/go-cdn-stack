@@ -9,11 +9,14 @@ import (
 
 // CDN is a validated edge configuration entry.
 type CDN struct {
-	id       string
-	domain   string
-	origin   string
-	isActive bool
-	cacheTTL uint
+	id                 string
+	domain             string
+	origin             string
+	isActive           bool
+	cacheTTL           uint
+	cacheMode          CacheMode
+	cachePolicy        CachePolicy
+	cachePolicyVersion string
 }
 
 func New(id, domain, origin string, isActive bool, cacheTTL uint) (CDN, error) {

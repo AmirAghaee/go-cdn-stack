@@ -140,7 +140,17 @@ func (s *Service) SaveRecords(ctx context.Context, expected int64, records []dom
 			if err := cdndomain.ValidateOrigin(record.Route, config.Origin, config.CacheTTL); err != nil {
 				return fmt.Errorf("%w: %w", domain.ErrInvalid, err)
 			}
+			if err := config.CacheMode.Validate(); err != nil {
+				return fmt.Errorf("%w: %w", domain.ErrInvalid, err)
+			}
 			record.Proxy.Origin = config.Origin
+			if config.CachePolicy != nil {
+				policy, err := config.CachePolicy.Normalize()
+				if err != nil {
+					return fmt.Errorf("%w: %w", domain.ErrInvalid, err)
+				}
+				record.Proxy.CachePolicy = &policy
+			}
 		}
 	}
 	return s.change(ctx, func(state *State) error {
@@ -149,6 +159,20 @@ func (s *Service) SaveRecords(ctx context.Context, expected int64, records []dom
 		}
 		if publish && state.Published.Number != state.Desired.Number {
 			return ErrConflict
+		}
+		// Older clients omit the policy when editing a DNS record.
+		for _, record := range records {
+			if record.Proxy == nil {
+				continue
+			}
+			if previous := proxyConfig(state.Desired, record.Route); previous != nil {
+				if record.Proxy.CachePolicy == nil {
+					record.Proxy.CachePolicy = previous.CachePolicy
+				}
+				if record.Proxy.CacheMode == "" {
+					record.Proxy.CacheMode = previous.CacheMode
+				}
+			}
 		}
 		state.RestoreRoutes = state.RestoreRoutes || state.Preparing
 		state.Preparing = false
@@ -184,7 +208,14 @@ func (s *Service) Rollback(ctx context.Context, expected int64) error {
 		if state.Desired.Number != expected || state.Pending != nil || state.Previous == nil {
 			return ErrConflict
 		}
-		return s.startPublication(ctx, state, Revision{Number: expected + 1, Records: state.Previous.Records})
+		records := slices.Clone(state.Previous.Records)
+		for index := range records {
+			if records[index].Proxy != nil {
+				proxy := records[index].Proxy.WithLegacyCacheDefaults()
+				records[index].Proxy = &proxy
+			}
+		}
+		return s.startPublication(ctx, state, Revision{Number: expected + 1, Records: records})
 	})
 }
 
@@ -407,7 +438,17 @@ func proxyChanged(current Revision, record domain.RecordSet) bool {
 		return false
 	}
 	previous := proxyConfig(current, record.Route)
-	return previous == nil || *previous != *record.Proxy
+	if previous == nil || previous.Origin != record.Proxy.Origin || previous.CacheTTL != record.Proxy.CacheTTL || previous.CacheMode != record.Proxy.CacheMode {
+		return true
+	}
+	var oldPolicy, newPolicy cdndomain.CachePolicy
+	if previous.CachePolicy != nil {
+		oldPolicy = *previous.CachePolicy
+	}
+	if record.Proxy.CachePolicy != nil {
+		newPolicy = *record.Proxy.CachePolicy
+	}
+	return !oldPolicy.Equal(newPolicy)
 }
 
 func changedProxies(current, next Revision) []domain.RecordSet {
@@ -532,7 +573,7 @@ func (s *Service) Reconcile(ctx context.Context) error {
 		}
 		if state.RestoreRoutes && s.proxy != nil {
 			for _, record := range changedProxies(Revision{}, state.Published) {
-				if err := s.proxy.EnsureProxy(ctx, record.Route, *record.Proxy); err != nil {
+				if err := s.proxy.EnsureProxy(ctx, record.Route, record.Proxy.WithLegacyCacheDefaults()); err != nil {
 					return err
 				}
 			}

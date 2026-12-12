@@ -20,6 +20,7 @@ const (
 	reasonNone               = "none"
 	reasonProxyOnly          = "proxy_only"
 	reasonRequestCredentials = "request_credentials"
+	reasonPathIneligible     = "path_ineligible"
 	reasonOriginIneligible   = "origin_ineligible"
 )
 
@@ -87,17 +88,26 @@ func (s *Service) Handle(ctx context.Context, request Request) Response {
 
 func (s *Service) selectResponse(ctx context.Context, request Request, item cdn.CDN) Response {
 	policy := evaluateRequestCachePolicy(request)
-	if item.CacheTTL() == 0 || request.Method != http.MethodGet || policy.bypass {
+	if item.ProxyOnly() || request.Method != http.MethodGet || policy.bypass {
 		if policy.onlyIfCached {
 			return cacheOnlyMiss()
 		}
 		response := s.fetch(ctx, request, item, StatusBypass)
 		switch {
-		case item.CacheTTL() == 0:
+		case item.ProxyOnly():
 			response.reason = reasonProxyOnly
 		case policy.credentials:
 			response.reason = reasonRequestCredentials
 		}
+		return response
+	}
+
+	if !item.MatchesCachePath(request.URI) {
+		if policy.onlyIfCached {
+			return cacheOnlyMiss()
+		}
+		response := s.fetch(ctx, request, item, StatusBypass)
+		response.reason = reasonPathIneligible
 		return response
 	}
 
@@ -137,7 +147,7 @@ func (s *Service) selectResponse(ctx context.Context, request Request, item cdn.
 		response := s.fetch(ctx, request, item, StatusMiss)
 		originResponseAt := s.now()
 		if !response.Local {
-			freshness, cacheable := cacheFreshness(originRequestAt, originResponseAt, item.CacheTTL(), response)
+			freshness, cacheable := cacheFreshness(originRequestAt, originResponseAt, item.CacheTTL(), response, item)
 			if !cacheable || (s.maxObjectSize > 0 && responseContentLength(response) > s.maxObjectSize) {
 				response.CacheStatus = StatusBypass
 				response.reason = reasonOriginIneligible

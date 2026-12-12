@@ -18,11 +18,20 @@ type Store struct {
 }
 
 type document struct {
-	ID       primitive.ObjectID `bson:"_id,omitempty"`
-	Origin   string             `bson:"origin"`
-	Domain   string             `bson:"domain"`
-	IsActive bool               `bson:"is_active"`
-	CacheTTL uint               `bson:"cache_ttl"`
+	ID                 primitive.ObjectID `bson:"_id,omitempty"`
+	Origin             string             `bson:"origin"`
+	Domain             string             `bson:"domain"`
+	IsActive           bool               `bson:"is_active"`
+	CacheTTL           uint               `bson:"cache_ttl"`
+	CacheMode          domain.CacheMode   `bson:"cache_mode,omitempty"`
+	CachePolicy        *policyDocument    `bson:"cache_policy,omitempty"`
+	CachePolicyVersion string             `bson:"cache_policy_version,omitempty"`
+}
+
+type policyDocument struct {
+	Path        string   `bson:"path"`
+	ContentType string   `bson:"content_type"`
+	Extensions  []string `bson:"extensions"`
 }
 
 func New(db *mongo.Database) *Store {
@@ -48,6 +57,8 @@ func (s *Store) Initialize(ctx context.Context) error {
 			continue
 		}
 		route.Domain = name
+		route.CachePolicy = nil
+		route.CacheMode = ""
 		if err := s.Update(ctx, route.ID, route); err != nil {
 			return fmt.Errorf("normalize existing CDN hostname: %w", err)
 		}
@@ -59,12 +70,12 @@ func (s *Store) Initialize(ctx context.Context) error {
 }
 
 func (s *Store) Create(ctx context.Context, item *cdn.CDN) error {
-	_, err := s.collection.InsertOne(ctx, fromCDN(item))
+	_, err := s.collection.InsertOne(ctx, newDocument(item))
 	return writeError("insert CDN route", err)
 }
 
 func (s *Store) EnsureActive(ctx context.Context, item *cdn.CDN) (bool, error) {
-	result, err := s.collection.UpdateOne(ctx, bson.M{"domain": item.Domain}, bson.M{"$set": fromCDN(item)}, options.Update().SetUpsert(true))
+	result, err := s.collection.UpdateOne(ctx, bson.M{"domain": item.Domain}, routeUpdate(item), options.Update().SetUpsert(true))
 	if err != nil {
 		return false, writeError("ensure active CDN route", err)
 	}
@@ -131,12 +142,7 @@ func (s *Store) Update(ctx context.Context, id string, item *cdn.CDN) error {
 		return cdn.ErrNotFound
 	}
 
-	result, err := s.collection.UpdateOne(ctx, bson.M{"_id": oid}, bson.M{"$set": bson.M{
-		"origin":    item.Origin,
-		"domain":    item.Domain,
-		"is_active": item.IsActive,
-		"cache_ttl": item.CacheTTL,
-	}})
+	result, err := s.collection.UpdateOne(ctx, bson.M{"_id": oid}, routeUpdate(item))
 	if err != nil {
 		return writeError("update CDN route", err)
 	}
@@ -162,18 +168,62 @@ func (s *Store) Delete(ctx context.Context, id string) error {
 	return nil
 }
 
-func fromCDN(item *cdn.CDN) document {
-	doc := document{
-		Origin: item.Origin, Domain: item.Domain, IsActive: item.IsActive, CacheTTL: item.CacheTTL,
-	}
+func newDocument(item *cdn.CDN) document {
+	doc := document{Origin: item.Origin, Domain: item.Domain, IsActive: item.IsActive, CacheTTL: item.CacheTTL, CacheMode: item.CacheMode}
 	if item.ID != "" {
 		doc.ID, _ = primitive.ObjectIDFromHex(item.ID)
+	}
+	if item.CachePolicy != nil && !item.CachePolicy.Equal(domain.CachePolicy{}) {
+		policy := policyDocument(*item.CachePolicy)
+		doc.CachePolicy = &policy
+	}
+	if doc.CachePolicy != nil || doc.CacheMode != "" {
+		doc.CachePolicyVersion = primitive.NewObjectID().Hex()
 	}
 	return doc
 }
 
-func (d document) toCDN() *cdn.CDN {
-	return &cdn.CDN{
-		ID: d.ID.Hex(), Origin: d.Origin, Domain: d.Domain, IsActive: d.IsActive, CacheTTL: d.CacheTTL,
+func routeUpdate(item *cdn.CDN) mongo.Pipeline {
+	fields := bson.M{
+		"origin": bson.M{"$literal": item.Origin}, "domain": bson.M{"$literal": item.Domain},
+		"is_active": item.IsActive, "cache_ttl": item.CacheTTL,
 	}
+
+	// Compare and replace in one write so concurrent updates never reuse a version.
+	// Use the new TTL as the fallback on a new document with no previous entries.
+	oldTTL := bson.M{"$ifNull": bson.A{"$cache_ttl", item.CacheTTL}}
+	unchanged := bson.A{
+		bson.M{"$eq": bson.A{bson.M{"$eq": bson.A{oldTTL, 0}}, item.CacheTTL == 0}},
+	}
+	if item.CacheMode != "" {
+		fields["cache_mode"] = item.CacheMode
+		unchanged = append(unchanged, bson.M{"$eq": bson.A{
+			bson.M{"$ifNull": bson.A{"$cache_mode", ""}}, item.CacheMode,
+		}})
+	}
+	if item.CachePolicy != nil {
+		policy := bson.M{"$literal": policyDocument(*item.CachePolicy)}
+		fields["cache_policy"] = policy
+		unchanged = append(unchanged, bson.M{"$eq": bson.A{
+			bson.M{"$ifNull": bson.A{"$cache_policy", bson.M{"$literal": policyDocument{}}}}, policy,
+		}})
+	}
+	fields["cache_policy_version"] = bson.M{"$cond": bson.A{
+		bson.M{"$and": unchanged},
+		bson.M{"$ifNull": bson.A{"$cache_policy_version", "$$REMOVE"}},
+		primitive.NewObjectID().Hex(),
+	}}
+	return mongo.Pipeline{bson.D{{Key: "$set", Value: fields}}}
+}
+
+func (d document) toCDN() *cdn.CDN {
+	item := &cdn.CDN{
+		ID: d.ID.Hex(), Origin: d.Origin, Domain: d.Domain, IsActive: d.IsActive, CacheTTL: d.CacheTTL,
+		CacheMode: d.CacheMode, CachePolicyVersion: d.CachePolicyVersion,
+	}
+	if d.CachePolicy != nil {
+		policy := domain.CachePolicy(*d.CachePolicy)
+		item.CachePolicy = &policy
+	}
+	return item
 }

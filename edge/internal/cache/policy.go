@@ -2,10 +2,13 @@ package cache
 
 import (
 	"math"
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/AmirAghaee/go-cdn-stack/edge/internal/cdn"
 )
 
 type requestCachePolicy struct {
@@ -77,13 +80,13 @@ type freshnessMetadata struct {
 }
 
 func cacheExpiry(now time.Time, configuredTTL uint, response Response) (time.Time, bool) {
-	metadata, ok := cacheFreshness(now, now, configuredTTL, response)
+	metadata, ok := cacheFreshness(now, now, configuredTTL, response, cdn.CDN{})
 	return metadata.expiresAt, ok
 }
 
-func cacheFreshness(requestTime, responseTime time.Time, configuredTTL uint, response Response) (freshnessMetadata, bool) {
+func cacheFreshness(requestTime, responseTime time.Time, configuredTTL uint, response Response, item cdn.CDN) (freshnessMetadata, bool) {
 	if response.StatusCode != http.StatusOK ||
-		!isCacheableContentType(firstHeader(response.Header, "Content-Type")) ||
+		!cacheableContentType(item, response.Header) ||
 		hasHeader(response.Header, "Set-Cookie") ||
 		!hasSupportedVary(response.Header) {
 		return freshnessMetadata{}, false
@@ -227,9 +230,21 @@ func hasSupportedVary(header map[string][]string) bool {
 	return true
 }
 
-func isCacheableContentType(contentType string) bool {
-	cacheable := []string{"image/", "font/", "text/css", "text/javascript", "application/javascript", "application/x-javascript", "video/", "audio/"}
-	for _, prefix := range cacheable {
+func cacheableContentType(item cdn.CDN, header map[string][]string) bool {
+	contentType := firstHeader(header, "Content-Type")
+	if item.HasCacheFilters() {
+		values := headerValues(header, "Content-Type")
+		if len(values) != 1 {
+			return false
+		}
+		mediaType, _, err := mime.ParseMediaType(values[0])
+		if err != nil || strings.Contains(mediaType, "*") || !item.MatchesContentType(mediaType) {
+			return false
+		}
+		contentType = mediaType
+	}
+
+	for _, prefix := range []string{"image/", "font/", "text/css", "text/javascript", "application/javascript", "application/x-javascript", "video/", "audio/"} {
 		if strings.HasPrefix(contentType, prefix) {
 			return true
 		}

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	cdndomain "github.com/AmirAghaee/go-cdn-stack/control-panel/internal/cdn/domain"
 	"github.com/AmirAghaee/go-cdn-stack/control-panel/internal/dnszone/domain"
 )
 
@@ -275,5 +276,66 @@ func TestReconcileUpdatesPublishedEdgePoolWithoutChangingRevision(t *testing.T) 
 		if !slices.Equal(actual, addresses) {
 			t.Fatalf("served IPs %v, want %v", actual, addresses)
 		}
+	}
+}
+
+func TestDNSProxyEditsPreserveOmittedCacheSettings(t *testing.T) {
+	s, _ := fixture(t, true)
+	routes := proxyFake{settings: make(map[string]domain.ProxyConfig)}
+	s.proxy = routes
+	ctx := t.Context()
+	if err := s.Publish(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	view, err := s.Get(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := domain.RecordSet{Owner: "media", Type: "A", TTL: 60, Proxy: &domain.ProxyConfig{
+		Origin: "https://origin.example.test", CacheTTL: 90, CacheMode: cdndomain.CacheModeSelective,
+		CachePolicy: &cdndomain.CachePolicy{Path: "/media/*", ContentType: "IMAGE/*", Extensions: []string{".JPG"}},
+	}}
+	if err := s.SaveRecords(ctx, view.State.Desired.Number, []domain.RecordSet{record}, true); !errors.Is(err, ErrPreparing) {
+		t.Fatalf("publish new route: %v", err)
+	}
+	if err := s.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	host := "media." + strings.TrimSuffix(s.zone.Name, ".")
+	want := cdndomain.CachePolicy{Path: "/media/*", ContentType: "image/*", Extensions: []string{".jpg"}}
+	if policy := routes.settings[host].CachePolicy; policy == nil || !policy.Equal(want) {
+		t.Fatalf("provisioned policy = %+v, want %+v", policy, want)
+	}
+
+	view, err = s.Get(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.Proxy.CachePolicy = nil
+	record.Proxy.CacheMode = ""
+	record.Proxy.CacheTTL = 120
+	if err := s.SaveRecords(ctx, view.State.Desired.Number, []domain.RecordSet{record}, true); !errors.Is(err, ErrPreparing) {
+		t.Fatalf("publish TTL change: %v", err)
+	}
+	if err := s.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if config := routes.settings[host]; config.CacheTTL != 120 || config.CacheMode != cdndomain.CacheModeSelective || config.CachePolicy == nil || !config.CachePolicy.Equal(want) {
+		t.Fatalf("provisioned proxy settings after TTL change: %+v", config)
+	}
+
+	view, err = s.Get(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.Proxy.CacheMode = cdndomain.CacheModeProxyOnly
+	if err := s.SaveRecords(ctx, view.State.Desired.Number, []domain.RecordSet{record}, true); !errors.Is(err, ErrPreparing) {
+		t.Fatalf("publish mode-only change: %v", err)
+	}
+	if err := s.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if config := routes.settings[host]; config.CacheMode != cdndomain.CacheModeProxyOnly || config.CacheTTL != 120 {
+		t.Fatalf("provisioned proxy settings after mode change: %+v", config)
 	}
 }

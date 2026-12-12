@@ -4,12 +4,22 @@ export interface User {
   created_at: string
 }
 
+export type CacheMode = 'proxy_only' | 'standard' | 'selective'
+
+export interface CachePolicy {
+  path?: string
+  content_type?: string
+  extensions?: string[]
+}
+
 export interface CDN {
   id: string
   origin: string
   domain: string
   is_active: boolean
   cache_ttl: number
+  cache_mode?: CacheMode
+  cache_policy?: CachePolicy
 }
 
 export interface CDNInput {
@@ -17,6 +27,8 @@ export interface CDNInput {
   domain: string
   is_active: boolean
   cache_ttl: number
+  cache_mode?: CacheMode
+  cache_policy?: CachePolicy
 }
 
 export interface LoginResponse {
@@ -44,7 +56,7 @@ export interface DNSRecordSet {
   ttl: number
   values: string[] | null
   route?: string
-  proxy?: { origin: string; cache_ttl: number }
+  proxy?: { origin: string; cache_ttl: number; cache_mode?: CacheMode; cache_policy?: CachePolicy }
   proxy_status?: 'draft' | 'preparing' | 'active' | 'unavailable'
 }
 

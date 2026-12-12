@@ -5,6 +5,8 @@ import (
 	"errors"
 	"log"
 	"strings"
+
+	"github.com/AmirAghaee/go-cdn-stack/control-panel/internal/cdn/domain"
 )
 
 var ErrExists = errors.New("cdn already exists")
@@ -43,8 +45,8 @@ func NewService(store Store, notifier RefreshNotifier, protection ...DNSProtecti
 	return service
 }
 
-func (s *Service) Create(ctx context.Context, origin, domain string, isActive bool, cacheTTL uint) error {
-	item, err := newRoute(origin, domain, isActive, cacheTTL)
+func (s *Service) Create(ctx context.Context, origin, hostname string, isActive bool, cacheTTL uint, settings ...domain.CacheSettings) error {
+	item, err := newRoute(origin, hostname, isActive, cacheTTL, cacheSettings(settings))
 	if err != nil {
 		return err
 	}
@@ -56,8 +58,8 @@ func (s *Service) Create(ctx context.Context, origin, domain string, isActive bo
 }
 
 // EnsureActive is used by DNS after recording the revision that owns the route.
-func (s *Service) EnsureActive(ctx context.Context, hostname, origin string, cacheTTL uint) error {
-	item, err := newRoute(origin, hostname, true, cacheTTL)
+func (s *Service) EnsureActive(ctx context.Context, hostname, origin string, cacheTTL uint, settings ...domain.CacheSettings) error {
+	item, err := newRoute(origin, hostname, true, cacheTTL, cacheSettings(settings))
 	if err != nil {
 		return err
 	}
@@ -71,6 +73,13 @@ func (s *Service) EnsureActive(ctx context.Context, hostname, origin string, cac
 	return nil
 }
 
+func cacheSettings(settings []domain.CacheSettings) domain.CacheSettings {
+	if len(settings) == 0 {
+		return domain.CacheSettings{}
+	}
+	return settings[0]
+}
+
 func (s *Service) List(ctx context.Context) ([]*CDN, error) {
 	return s.store.List(ctx)
 }
@@ -79,8 +88,8 @@ func (s *Service) Get(ctx context.Context, id string) (*CDN, error) {
 	return s.store.Get(ctx, id)
 }
 
-func (s *Service) Update(ctx context.Context, id, origin, domain string, isActive bool, cacheTTL uint) error {
-	item, err := newRoute(origin, domain, isActive, cacheTTL)
+func (s *Service) Update(ctx context.Context, id, origin, hostname string, isActive bool, cacheTTL uint, settings ...domain.CacheSettings) error {
+	item, err := newRoute(origin, hostname, isActive, cacheTTL, cacheSettings(settings))
 	if err != nil {
 		return err
 	}

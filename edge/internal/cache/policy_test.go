@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"testing"
 	"time"
+
+	"github.com/AmirAghaee/go-cdn-stack/edge/internal/cdn"
 )
 
 func TestEvaluateRequestCachePolicy(t *testing.T) {
@@ -197,7 +199,7 @@ func TestCacheFreshnessIncludesOriginResponseDelay(t *testing.T) {
 		),
 	}
 
-	metadata, ok := cacheFreshness(requestTime, responseTime, 120, response)
+	metadata, ok := cacheFreshness(requestTime, responseTime, 120, response, cdn.CDN{})
 	if !ok {
 		t.Fatal("cacheFreshness() rejected cacheable response")
 	}
