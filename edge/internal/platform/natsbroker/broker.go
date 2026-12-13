@@ -15,9 +15,10 @@ const (
 )
 
 type Broker struct {
-	connection  *nats.Conn
-	connected   chan struct{}
-	connectOnce sync.Once
+	connection       *nats.Conn
+	connected        chan struct{}
+	connectionEvents chan struct{}
+	connectOnce      sync.Once
 }
 
 func New(url string) (*Broker, error) {
@@ -26,9 +27,13 @@ func New(url string) (*Broker, error) {
 }
 
 func newBroker(url string, reconnectDelay nats.ReconnectDelayHandler, options ...nats.Option) (*Broker, error) {
-	broker := &Broker{connected: make(chan struct{})}
+	broker := &Broker{connected: make(chan struct{}), connectionEvents: make(chan struct{}, 1)}
 	markConnected := func(*nats.Conn) {
 		broker.connectOnce.Do(func() { close(broker.connected) })
+		select {
+		case broker.connectionEvents <- struct{}{}:
+		default:
+		}
 	}
 	connectionOptions := []nats.Option{
 		nats.RetryOnFailedConnect(true),
@@ -59,6 +64,8 @@ func (b *Broker) Subscribe(subject string, handler func(message string)) error {
 	})
 	return err
 }
+
+func (b *Broker) ConnectionEvents() <-chan struct{} { return b.connectionEvents }
 
 func (b *Broker) Connected() bool { return b.connection.IsConnected() }
 

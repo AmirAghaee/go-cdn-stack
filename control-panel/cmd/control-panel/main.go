@@ -96,13 +96,20 @@ func main() {
 		log.Fatalf("register health subscriber: %v", err)
 	}
 
+	adminAuth := identityhttp.Auth(tokenManager)
+	edgeAuth := identityhttp.ServiceAuth(cfg.EdgeServiceToken)
 	router := httpserver.New(
 		identityhttp.New(identityService),
 		cdnhttp.New(cdnService),
-		identityhttp.Auth(tokenManager),
-		identityhttp.ServiceAuth(cfg.EdgeServiceToken),
+		adminAuth,
+		edgeAuth,
 		healthhttp.New(healthService),
 	)
+	if err := configureCachePurge(ctx, cfg, client.Database(cfg.DB), cdnService, broker,
+		router.Group("/api/cdns/:id/cache-purges", adminAuth),
+		router.Group("/edge/v1/cache-purges", edgeAuth)); err != nil {
+		log.Fatalf("initialize cache purge: %v", err)
+	}
 	workerContext, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	var workers sync.WaitGroup

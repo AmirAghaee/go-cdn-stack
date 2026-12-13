@@ -164,7 +164,7 @@ func (s *Service) selectResponse(ctx context.Context, request Request, item cdn.
 				if err != nil {
 					*response.fillResult = fillWriteError
 				} else {
-					response.Body = newCacheFillBody(response.Body, pending, s.maxObjectSize, response.fillResult)
+					response.Body = newCacheFillBody(response.Body, &flightEntry{PendingEntry: pending, group: &s.flights, key: key, flight: flight}, s.maxObjectSize, response.fillResult)
 					response.Body = newFlightBody(response.Body, func() { s.flights.finish(key, flight) })
 					return response
 				}

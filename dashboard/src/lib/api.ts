@@ -1,4 +1,4 @@
-import type { CDN, CDNInput, CertificateFleet, DNSDomain, DNSPublication, DNSRecordSet, DNSZone, LoginResponse, MessageResponse, NodeHealth, User } from '../types'
+import type { CachePurgeInput, CachePurgeOperation, CDN, CDNInput, CertificateFleet, DNSDomain, DNSPublication, DNSRecordSet, DNSZone, LoginResponse, MessageResponse, NodeHealth, User } from '../types'
 
 const API_BASE = '/control-api'
 
@@ -77,6 +77,10 @@ export const api = {
     body: JSON.stringify({ password }),
   }),
   deleteUser: (id: string) => request<void>(`/api/users/${id}`, { method: 'DELETE' }),
+  listCachePurges: (cdnID: string) => request<CachePurgeOperation[]>(`/api/cdns/${cdnID}/cache-purges`),
+  createCachePurge: (cdnID: string, input: CachePurgeInput) => request<CachePurgeOperation>(`/api/cdns/${cdnID}/cache-purges`, {
+    method: 'POST', body: JSON.stringify(input),
+  }),
   listCDNs: () => request<CDN[]>('/api/cdns'),
   getCDN: (id: string) => request<CDN>(`/api/cdns/${id}`),
   createCDN: (input: CDNInput) => request<void>('/api/cdns', {

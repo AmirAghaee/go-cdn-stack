@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"errors"
 	"sync"
 )
 
@@ -35,4 +36,40 @@ func (g *flightGroup) finish(key string, completed *flight) {
 	}
 	delete(g.flights, key)
 	close(completed.done)
+}
+
+var errFillPurged = errors.New("cache fill superseded by purge")
+
+type flightEntry struct {
+	PendingEntry
+	group  *flightGroup
+	key    string
+	flight *flight
+}
+
+func (e *flightEntry) Commit() error {
+	e.group.mu.Lock()
+	defer e.group.mu.Unlock()
+	if e.group.flights[e.key] != e.flight {
+		if err := e.Abort(); err != nil {
+			return err
+		}
+		return errFillPurged
+	}
+	return e.PendingEntry.Commit()
+}
+
+// InvalidateFills serializes removal of committed entries with publication
+// and detaches matching flights so later misses can start a fresh fetch.
+func (s *Service) InvalidateFills(hostname, uri string, remove func() error) error {
+	g := &s.flights
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for key, existing := range g.flights {
+		if MatchesPurgeTarget(key, hostname, uri) {
+			delete(g.flights, key)
+			close(existing.done)
+		}
+	}
+	return remove()
 }

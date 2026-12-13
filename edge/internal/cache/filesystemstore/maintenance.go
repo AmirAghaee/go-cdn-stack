@@ -28,6 +28,7 @@ func (s *Store) reconcile() error {
 	}
 	now := time.Now()
 	referencedBodies := make(map[string]int64)
+	knownKeys := make(map[string]struct{})
 	for _, file := range files {
 		if file.IsDir() || !isCacheMetadata(file.Name()) {
 			continue
@@ -58,9 +59,16 @@ func (s *Store) reconcile() error {
 			_ = os.Remove(item.FilePath)
 			continue
 		}
+		knownKeys[item.Key] = struct{}{}
 		referencedBodies[item.FilePath] = item.BodySize
 		s.cache.SetWithTTL(item.Key, item, 1, time.Until(item.ExpiresAt))
 	}
+	for key := range s.knownKeys {
+		if _, exists := knownKeys[key]; !exists {
+			s.cache.Del(key)
+		}
+	}
+	s.knownKeys = knownKeys
 	s.cache.Wait()
 
 	for _, file := range files {

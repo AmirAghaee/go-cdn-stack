@@ -28,6 +28,7 @@ type Store struct {
 	mu              sync.Mutex
 	activeTemps     map[string]struct{}
 	accountedBodies map[string]int64
+	knownKeys       map[string]struct{}
 	sizeBytes       int64
 	itemCount       int
 }
@@ -54,7 +55,7 @@ func New(directory string, cleanerInterval time.Duration, metrics StorageMetrics
 	}
 	store := &Store{
 		directory: absoluteDirectory, cleanerInterval: cleanerInterval, metrics: metrics,
-		activeTemps: make(map[string]struct{}), accountedBodies: make(map[string]int64),
+		activeTemps: make(map[string]struct{}), accountedBodies: make(map[string]int64), knownKeys: make(map[string]struct{}),
 	}
 	memory, err := ristretto.NewCache(&ristretto.Config[string, metadata]{
 		NumCounters: 1e7,
@@ -129,6 +130,7 @@ func (s *Store) deleteLocked(key string, item metadata) {
 	}
 	_ = os.Remove(s.metadataPath(key))
 	s.cache.Del(key)
+	delete(s.knownKeys, key)
 }
 
 func (s *Store) removeBodyLocked(path string) {

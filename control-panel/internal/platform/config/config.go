@@ -9,6 +9,7 @@ import (
 )
 
 type Config struct {
+	CachePurgeEdges              string        `mapstructure:"CACHE_PURGE_EDGES"`
 	AppURL                       string        `mapstructure:"APP_URL"`
 	MongoURI                     string        `mapstructure:"MONGO_URI"`
 	DB                           string        `mapstructure:"MONGO_DB"`
@@ -37,6 +38,7 @@ func Load() *Config {
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	v.AutomaticEnv()
 
+	v.SetDefault("CACHE_PURGE_EDGES", "")
 	v.SetDefault("APP_URL", "127.0.0.1:9001")
 	v.SetDefault("MONGO_URI", "mongodb://admin:admin@localhost:27017")
 	v.SetDefault("MONGO_DB", "cdndb")

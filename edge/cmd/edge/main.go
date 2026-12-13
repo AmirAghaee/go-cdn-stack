@@ -58,6 +58,12 @@ func main() {
 		log.Fatalf("initialize cache store: %v", err)
 	}
 	defer cacheStore.Close()
+	recoverCtx, cancelRecovery := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	err = cacheStore.RecoverPurge(recoverCtx)
+	cancelRecovery()
+	if err != nil {
+		log.Fatalf("recover interrupted cache purge: %v", err)
+	}
 	if err := cacheStore.Load(); err != nil {
 		log.Printf("load cache metadata: %v", err)
 	}
@@ -169,6 +175,10 @@ func main() {
 		log.Printf("register CDN snapshot subscriber: %v", err)
 	}
 	go runHealthPublisher(ctx, broker, snapshotService, instance, initiallyConnected)
+	purgeDone, err := startCachePurge(ctx, cfg, broker, cacheService, cacheStore, controlPanelHTTPClient)
+	if err != nil {
+		log.Fatalf("configure cache purge: %v", err)
+	}
 
 	serverErrors := make(chan error, 2)
 	go serve(publicServer, "public", serverErrors)
@@ -190,6 +200,7 @@ func main() {
 		log.Printf("shut down internal server: %v", err)
 	}
 	<-certificateDone
+	<-purgeDone
 }
 
 func purgeCache(directory string, args []string) error {

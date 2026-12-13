@@ -22,6 +22,7 @@ services:
       MONGO_URI: mongodb://admin:admin@mongo:27017/?authSource=admin
       JWT_SECRET: ${JWT_SECRET:-local-development-secret}
       EDGE_SERVICE_TOKEN: ${EDGE_SERVICE_TOKEN:-local-edge-service-token}
+      CACHE_PURGE_EDGES: "${CACHE_PURGE_EDGES:-}"
       POWERDNS_URL: http://powerdns:8081
       POWERDNS_API_KEY: ${LOCAL_PDNS_API_KEY:-local-powerdns-demo-key}
       POWERDNS_DNS_ADDRESS: powerdns:53
@@ -67,6 +68,7 @@ services:
       CONTROL_PANEL_URL: http://control-panel:9001
       NATS_URL: nats://nats:4222
       EDGE_SERVICE_TOKEN: ${EDGE_SERVICE_TOKEN:-local-edge-service-token}
+      APP_NAME: "${APP_NAME:-EDGE01}"
       ORIGIN_ALLOWED_CIDRS: ${ORIGIN_ALLOWED_CIDRS:-${LAB_ORIGIN_IP:-172.30.245.2}/32}
       CERTIFICATE_MANAGEMENT_ENABLED: ${CERTIFICATE_MANAGEMENT_ENABLED:-false}
       CERTIFICATE_CACHE_DIR: /root/certificates

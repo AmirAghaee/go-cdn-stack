@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"errors"
 	"io"
 	"sync"
 )
@@ -75,10 +76,14 @@ func (b *cacheFillBody) Read(buffer []byte) (int, error) {
 	if readErr == io.EOF {
 		if b.active {
 			b.active = false
-			if err := b.pending.Commit(); err != nil {
-				*b.result = fillWriteError
-			} else {
+			err := b.pending.Commit()
+			switch {
+			case err == nil:
 				*b.result = fillStored
+			case errors.Is(err, errFillPurged):
+				*b.result = fillAborted
+			default:
+				*b.result = fillWriteError
 			}
 		}
 	} else if readErr != nil {

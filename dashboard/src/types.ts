@@ -93,3 +93,13 @@ export interface CertificateFleet {
     message: string
   }[]
 }
+
+export type CachePurgeInput = { scope: 'url', url: string } | { scope: 'hostname' }
+
+export type CachePurgeOperation = {
+  id: string
+  hostname: string
+  uri?: string
+  created_at: string
+  targets: { edge_id: string, state: 'pending' | 'applied' | 'failed' | 'retired' }[]
+}

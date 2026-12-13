@@ -136,6 +136,7 @@ func (p *pendingEntry) publishLocked() error {
 	if p.oldPath != "" && p.oldPath != p.finalPath {
 		p.store.removeBodyLocked(p.oldPath)
 	}
+	p.store.knownKeys[p.key] = struct{}{}
 	p.store.addAccountingLocked(p.finalPath, p.metadata.BodySize)
 	return nil
 }
@@ -164,6 +165,10 @@ func (p *pendingEntry) unregisterTemp() {
 }
 
 func writeAtomic(path string, data []byte, mode os.FileMode) error {
+	return replaceFile(path, data, mode, false)
+}
+
+func replaceFile(path string, data []byte, mode os.FileMode, durable bool) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".cache-*.tmp")
 	if err != nil {
 		return err
@@ -177,6 +182,12 @@ func writeAtomic(path string, data []byte, mode os.FileMode) error {
 	if err := tmp.Chmod(mode); err != nil {
 		tmp.Close()
 		return err
+	}
+	if durable {
+		if err := tmp.Sync(); err != nil {
+			_ = tmp.Close()
+			return err
+		}
 	}
 	if err := tmp.Close(); err != nil {
 		return err

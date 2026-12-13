@@ -33,7 +33,7 @@ func TestReconnectBackoffIsBounded(t *testing.T) {
 func TestInitialFailureRetriesAndActivatesSubscription(t *testing.T) {
 	dialer := &recoveringDialer{subscribed: make(chan struct{}), published: make(chan struct{})}
 	broker, err := newBroker(
-		"nats://retry.test:4222",
+		"nats://127.0.0.1:4222",
 		func(int) time.Duration { return time.Millisecond },
 		nats.SetCustomDialer(dialer),
 		nats.Timeout(20*time.Millisecond),
@@ -54,6 +54,11 @@ func TestInitialFailureRetriesAndActivatesSubscription(t *testing.T) {
 	defer cancel()
 	if err := broker.WaitForConnection(ctx); err != nil {
 		t.Fatalf("WaitForConnection() error = %v", err)
+	}
+	select {
+	case <-broker.ConnectionEvents():
+	case <-ctx.Done():
+		t.Fatal("connection recovery did not trigger reconciliation")
 	}
 	select {
 	case <-dialer.subscribed:
@@ -84,7 +89,7 @@ func TestInitialFailureRetriesAndActivatesSubscription(t *testing.T) {
 func TestWaitForConnectionHonorsCancellation(t *testing.T) {
 	dialer := &failingDialer{}
 	broker, err := newBroker(
-		"nats://unavailable.test:4222",
+		"nats://127.0.0.1:4222",
 		func(int) time.Duration { return time.Millisecond },
 		nats.SetCustomDialer(dialer),
 		nats.Timeout(time.Millisecond),
